@@ -1,0 +1,4480 @@
+# IL2CPP Structure Reference — Full IDA Analysis
+**Date: 2026-12-07 | Validated against live process via IDA Pro**
+
+---
+
+## Table of Contents
+1. Architecture Overview — Root navigation map + how to reach any data
+2. Core Patterns — Reactive<T>, Dict, List, VALUETYPE
+3. Character Data — BattleCharacterModel (0x358), CommonData, PrivateData, PublicData
+4. Combat System — Knockout, Revival, Arrest, Shot blocking, Melee
+5. Vehicle System — CarModel, HelicopterModel, CarDescription
+6. World Entities — WEM overview, entity dicts
+7. Player Economy — PlayerBattleModel (0x338), Coins, VIP, Crimes, Authority
+8. Party & Social — PartyModel, PartyData, Members
+9. Environment & Security — Cameras, Alarms, NPCs, Doors
+10. Sound & Events — Location events
+11. UI & Map — Map markers, compass
+12. Weapon & Item System — Descriptions, spread, ammo
+13. Feature Implementation Guide — Pseudocode for 47 features
+14. Priority Matrix — S+/S/A/B/C tiers
+15-32. Extended Systems — Network, Death, Clan, Settlement, Vehicle, Plot, Grenade, Chat, BattlePass, Mail, Misc
+33. GameModel & Global State — Complete singleton tree, BattlePass, Mail, Achievements, Clan, Weapons
+47. **Vehicle Complete** — CarModel (0x248), HelicopterModel (0x190), CarEngineModel, Physics
+48. **Customization & Skins** — CustomizationData (0x140), Tattoos, WeaponSkins, CharacterCustomization
+49. **Inventory Deep** — InventoryItemDescription (0x1E8), InventorySlotModel, Ammo, Durability
+50. **Input & Movement** — BattleInputModel (0xF8), BattleInputData (0x108), MovementData, Sprint
+51. **GlobalModel Complete** — Full 140-field dump (0x468), all sub-models mapped
+52. **World Structures** — LocationDescription (0x228), Doors, Security, LocationEvents, Roulette
+53. **Entity Models** — PlayerEntityModel, BattleCharacterEntityModel, CarEntityModel
+34. Shot & Damage — ShotEventData, ShotResult, HitData, DamageData
+35. Weapon System Extended — UsableItem, Heal, TimeEffect, Throwable
+36. Character Sub-Models — Aiming, Sprint, Rotation, Health, Transform, Velocity
+37. Vehicle Deep — CarData (0x158), HelicopterData, Wheel/Steering/Transmission, Trunk
+38. World Entities Complete — All 50+ entity dicts with offsets
+39. Building System — BuildingModel/Data, SafeDoor, MainBuilding, Outbuilding
+40. Inventory & Equip — QuickSlots, Pockets, EquipSlot, Armor
+41. Party Extended — PartyData, PartyMemberData (0x88), RegionUserPartyData
+42. Miscellaneous — Grenade extended, Access/Unlock/Breach, VehicleSpawner, Subscribe
+43. Workbench & Production — CargoProduction, CargoCharge, CargoExchange, MoneyWorkbench
+44. NPC & Location — LocationNpc, LocationEvent, StaticMapMarker
+45. Character State & Sub-States — StateModel, Fire, Reload, ItemAction, Surrender, Emotion, Camera
+46. **Complete Access Chains** — Step-by-step C pseudocode for reading ALL data from root
+
+---
+
+## 1. Architecture Overview
+
+### Root Navigation Map
+```
+Game (root singleton, klass at 0x321145d0)
++0xD8 GameModel (instance_size=0xB0)
++0x10 _battleModel → BattleModel
++0x18 _realmModel → RealmModel
++0x30 GlobalModel → GlobalModel (0x468)
++0xA0 UserData → UserData
+
+BattleModel (instance_size=0x658, klass at 0x31f9fe40)
++0x38 Time → TimeModel (server/client time)
++0x90 BattleEntitiesModel → (entities, player, world)
++0xA0 DataModels → DataModels (serializers)
++0x180 InventoryModels → (all inventory management)
++0x190 MarkersModel → (map/3D markers)
++0x1E0 MapMarkersModel → (map markers)
++0x338 VehiclesModel → (vehicle management)
++0x358 BattleCameraModel → (camera position/orientation)
++0x378 SettlementModel → (settlement system)
++0x3C0 CompassMarkersModel → (compass UI markers)
+
+BattleEntitiesModel (instance_size=0xE8)
++0x18 _playerBattleModel → PlayerBattleModel (0x338)
++0x60 _worldEntitiesModel → WorldEntitiesModel (0x8D8)
++0xB8 _timeModel → TimeModel
++0xD0 Player → PlayerEntityModel
+
+GlobalModel (instance_size=0x468)
++0x80 PublicIdModel → (player public ID + name)
++0xB8 RealmModel → (realm/region state)
++0xC8 PartyModel → (party system)
++0xD0 ClanModel → (clan system)
++0xE0 CoinsModel → (coin currency)
++0xF0 CryptoCoinsModel → (crypto currency)
+```
+
+### How to Navigate to ANY Data
+```
+Step 1 — Find the Game singleton (static Il2CppClass pointer in .data)
+Step 2 — Game+0xD8 → GameModel
+Step 3 — GameModel+0x10 → BattleModel
+Step 4 — Branch to target:
+
+For CHARACTER data:
+BattleModel+0x90 → BattleEntitiesModel
+BattleEntitiesModel+0x60 → WorldEntitiesModel
+WEM+0x18 → _battleCharacters dict (Dict<I4,CLS>)
+dict entry value → BattleCharacterModel (0x358)
+
+For LOCAL PLAYER:
+BattleEntitiesModel+0xD0 → PlayerEntityModel
+PlayerEntityModel+0x28 → PublicId (match with WEM dict)
+
+For PLAYER ECONOMY (coins, battle pass, death, wanted):
+BattleEntitiesModel+0x18 → PlayerBattleModel (0x338)
+
+For VEHICLES:
+WEM+0x60 → _cars dict | WEM+0x68 → _helicopters dict
+
+For WORLD OBJECTS (containers, doors, loot, buildings):
+WEM+0x20 → _containers | WEM+0x48 → _doors
+WEM+0x38 → _loots | WEM+0x190 → _buildings
+
+For PARTY:
+GlobalModel+0xC8 → PartyModel
+
+For CLAN:
+GlobalModel+0xD0 → ClanModel
+```
+
+### PlayerEntityModel (instance_size=0x30)
+```
++0x18 ClientModel → CharacterClientModel (0x128, visual/interpolation)
++0x20 ServerModel → (server authority data)
++0x28 PublicId (I8)
+```
+
+---
+
+## 2. Core Patterns
+
+### Reactive\<T\> Pattern
+Most game state is wrapped in `Reactive<T>`. Value lives at **+0x18** of the wrapper object.
+
+```
+Reading a Reactive<T> field:
+1. Read pointer at (parent + field_offset) → reactive_ptr
+2. Read value at (reactive_ptr + 0x18) → actual value
+
+Example — read Health (Reactive<I4>):
+common_data = read_ptr(char + 0x20) // BattleCharacterData.CommonData
+private_data = read_ptr(common_data + 0x28) // → PrivateData
+health_reactive = read_ptr(private_data + 0x38)
+health_value = read_i32(health_reactive + 0x18)
+```
+
+### Dict\<int, T\> Pattern
+Dictionaries use: `entries_array = dict_ptr + 0x18`, `count = dict_ptr + 0x20`.
+Each entry: `key = entries + 0x28 + i*0x18`, `value = entries + 0x30 + i*0x18`.
+
+### List\<T\> Pattern
+Lists use: `items_array = list + 0x10`, `count = list + 0x18`.
+Each item: `items + 0x20 + i*0x08`.
+
+### VALUETYPE Inline Embedding
+For structs embedded inline (VT fields), the sub-fields are at:
+`absolute_offset = parent_field_offset + (sub_field_offset - 0x10)`
+
+---
+
+## 3. Character Data Structures
+
+### BattleCharacterModel (instance_size=0x358, 100 fields)
+The main character container. Access: WEM+0x18 → _battleCharacters dict → value.
+
+```
++0x10 PrivateModel CLASS // private sub-model
++0x38 Id I4 // ★ entity ID
++0x40 Data CLASS→BattleCharacterData
++0x48 Config CLASS→BattleCharacterConfig
++0x58 Transform CLASS→TransformModel
++0x70 LookDirection CLASS
++0x80 TurningModel CLASS
++0x98 Input CLASS
++0xB8 Velocity CLASS→VelocityModel
++0xC0 FireModel CLASS→FireModel
++0xC8 CharacterControllerState Reactive<CLS> // ground/air/water
++0xF0 IsDead Reactive<BOOL> // ★ dead
++0xF8 ShotArgsModel CLASS
++0x100 ShotResultModel CLASS→ShotResultModel
++0x110 DamageImmuneModel CLASS
++0x130 SkeletonAnimationModel CLASS
++0x138 SkeletonModel CLASS→SkeletonModel
++0x148 IsSprintingModel Reactive<BOOL> // ★ sprinting
++0x150 Weapon CLASS→WeaponModel
++0x158 WeaponReload CLASS→WeaponReloadModel
++0x160 CrouchModel CLASS
++0x170 ItemInHandsModel CLASS→ItemInHandsModel
++0x180 CharacterSpeedModel CLASS
++0x188 ItemActionProcess CLASS→ItemActionProcessModel
++0x1A0 UsableItemModel CLASS
++0x1A8 ThrowableItemModel CLASS
++0x1B0 EnterLeaveVehicleRequest CLASS
++0x1B8 HasArmor Reactive<BOOL> // ★ has armor
++0x1C0 Nickname Reactive<STR> // ★ nickname
++0x1D0 InVehicleModel CLASS→InVehicleModel
++0x1E8 StateModel CLASS→BattleCharacterStateModel
++0x1F8 BattleStanceModel CLASS→BattleStanceModel
++0x200 ArmedModel CLASS→CharacterArmedModel
++0x210 Role Reactive<CLS> // ★ cop/robber
++0x250 SurrenderCommandModel CLASS
++0x258 ArrestTargetModel CLASS→ArrestTargetModel
++0x260 PlayerBattleModel CLASS→PlayerBattleModel
++0x290 MeleeAttackModel CLASS→MeleeAttackModel
++0x2A0 KnockoutModel CLASS→KnockoutModel
++0x2A8 RevivalModel CLASS→RevivalModel
++0x2D8 KnockdownModel CLASS
++0x2E8 EmotionModel CLASS→EmotionModel
++0x2F0 CargoModel CLASS→CargoModel
++0x300 BlindedEffectModel Reactive<CLS>
++0x318 SurrenderStateModel CLASS→SurrenderStateModel
++0x328 ImmuneStateModel CLASS
+```
+
+### BattleCharacterData (instance_size=0x38)
+```
++0x20 CommonData (CLASS→BattleCharacterCommonData)
++0x28 PrivateData (CLASS→BattleCharacterPrivateData)
++0x30 PublicData (CLASS→BattleCharacterPublicData)
+```
+
+### BattleCharacterCommonData (instance_size=0x228)
+Replicated to all clients — visible state of every character.
+
+```
++0x20 Role Reactive<CLS> // cop/robber/prisoner
++0x28 Position Reactive<VT> // Vec3 position
++0x30 LookDirection Reactive<VT> // Vec3 look dir
++0x38 Rx Reactive<R4> // rotation X
++0x40 Ry Reactive<R4> // rotation Y
++0x48 Rz Reactive<R4> // rotation Z
++0x50 TurningStartTs Reactive<I8>
++0x58 TurningToLeft Reactive<BOOL>
++0x60 TurningOriginalYaw Reactive<R4>
++0x68 IsFiring Reactive<BOOL> // ★ shooting right now
++0x70 ShotEndTs Reactive<I8>
++0x78 CharacterControllerState Reactive<CLS> // ground/air/water
++0x88 IsSprinting Reactive<BOOL> // ★ sprinting
++0x90 ReloadState Reactive<CLS> // reload state
++0x98 ReloadEndTs Reactive<I8>
++0xA0 IsBackgroundReload Reactive<BOOL>
++0xA8 IsCrouching Reactive<BOOL> // ★ crouching
++0xB0 CrouchTransitionEndTs Reactive<I8>
++0xB8 ItemInHands Reactive<CLS> // ★ current item/weapon
++0xC8 ItemActionType Reactive<CLS>
++0xD0 ItemActionCastProcess Reactive<BOOL>
++0xE0 IsDead Reactive<BOOL> // ★ dead
++0xE8 WeaponClickTickIndex Reactive<I4>
++0xF0 VehicleEntityId Reactive<I4> // ★ in which vehicle
++0xF8 VehicleSeatSlot Reactive<CLS>
++0x100 BattleStance Reactive<CLS>
++0x108 IsArmed Reactive<BOOL> // ★ has weapon out
++0x120 SurrenderTs Reactive<I8>
++0x128 SurrenderCommandTs Reactive<I8>
++0x130 ArrestTs Reactive<I8>
++0x138 ArrestState Reactive<CLS>
++0x140 UncuffBySomeoneTs Reactive<I8>
++0x158 KnockoutEndTs Reactive<I8> // ★ knockout timer
++0x160 KnockoutPhase Reactive<CLS>
++0x168 KnockoutHitDirSectorIdx Reactive<I4>
++0x170 ReviveEndTs Reactive<I8> // ★ revive timer
++0x188 KnockdownEndTs Reactive<I8>
++0x190 IsKnockedForward Reactive<BOOL>
++0x198 EmotionEndTs Reactive<I8>
++0x1A0 Emotion Reactive<CLS>
++0x1A8 ProlongedInteractionEID Reactive<I4>
++0x1C8 BlindedEffect Reactive<CLS> // ★ blinded (flash)
++0x1D0 CurrentWeaponSkin Reactive<CLS>
++0x200 ImmuneEndTs Reactive<I8> // ★ immune timer
++0x208 IsLeftShoulderView Reactive<BOOL> // shoulder swap
++0x210 HasMovementIntention Reactive<BOOL>
++0x218 BribeCoinsAmount Reactive<I4>
++0x220 TimeFalling Reactive<I8> // fall tracking
+```
+
+### BattleCharacterPublicData (instance_size=0x58)
+Data visible to other players about shots.
+
+```
++0x20 ShotPosition Reactive<VT> // ★ Vec3: where shot from
++0x28 ShotDirection Reactive<VT> // ★ Vec3: shot direction
++0x30 ShotWeapon Reactive<CLS> // weapon used for shot
++0x38 HasArmor Reactive<BOOL> // ★ wearing armor
++0x40 VehicleType Reactive<CLS>
++0x50 Nickname Reactive<STR> // ★ player name
+```
+
+### BattleCharacterPrivateData (instance_size=0x1E8)
+Private to the owning player.
+
+```
++0x20 InventoryItems CLASS
++0x28 EquipSlotsDelays CLASS
++0x38 Health Reactive<I4> // ★ current HP
++0x50 SprintTransitionEndTs Reactive<I8>
++0x58 SprintCooldownEndTs Reactive<I8>
++0x68 TargetAiming Reactive<BOOL> // wants to aim
++0x70 Aiming Reactive<BOOL> // ★ actually aiming
++0x78 AimStateEndTs Reactive<I8>
++0x80 AimCooldownEndTs Reactive<I8>
++0x88 AimState Reactive<CLS>
++0x90 AimMode Reactive<CLS>
++0x98 HitsMask Reactive<I8>
++0xA0 HitsTs Reactive<I8>
++0xB8 WeaponSpread Reactive<R4> // ★ current spread value
++0xC0 CrouchIntention Reactive<BOOL>
++0xD0 CheatSprintEnabled Reactive<BOOL>
++0x138 HideObjectEntityId Reactive<I4> // hiding in object
++0x150 InteractEntityId Reactive<I4> // interacting with
++0x168 FallDmgTrackActive Reactive<BOOL>
++0x170 FallDmgTrackStartY Reactive<R4> // ★ fall damage start Y
++0x1C8 StaminaDirChangeAmt Reactive<I4> // stamina
++0x1D0 StaminaDecreaseDir Reactive<BOOL>
++0x1D8 DetentionPoints Reactive<I4> // ★ police detection
++0x1E0 DetentionPointDecTs Reactive<I8>
+```
+
+### BattleCharacterConfig (instance_size=0xD0+)
+Character configuration constants.
+
+```
++0x28 MaxHealth I4 // max HP
++0x2C CriticalHealth I4 // critical HP threshold
++0x60 CameraRadius R4
++0x68 SprintTransitionTime I8
++0x70 SprintCooldownTime I8
++0x78 MaxSprintAngleDot R4
++0x80 CrouchTransitionTime I8
++0x88 StartInventoryLines I4
++0x8C StartPocketsCount I4
++0xB8 JumpStartVelocityY R4 // jump velocity
++0xBC AirControlAcceleration R4
++0xC0 AirControlMaxVelocity R4
++0xC4 WeaponSpreadMovingThreshold R4
++0xCC BlockableShotRange R4
+```
+
+### CharacterClientModel (instance_size=0x128)
+Client-side character rendering/animation state.
+
+```
++0x28 Movement (CLASS→MovementModel)
++0x38 RotationModel (CLASS)
++0x48 RelativeVelocityModel (CLASS)
++0x58 SelfHitsModel (CLASS)
++0x60 StateAnimationModel (CLASS)
++0x68 CharacterReloadingModel (CLASS)
++0x70 CharacterCrouchModel (CLASS)
++0x78 SelectedItemModel (CLASS)
++0x88 CharacterArmedModel (CLASS)
++0x98 VisibleModel (CLASS)
++0xA0 VelocityModel (CLASS)
++0xB0 IsHiddenModel (CLASS)
++0xB8 CharacterFireModel (CLASS)
++0xD0 CharacterAimingModel (CLASS)
+```
+
+### CharacterFireModel (instance_size=0x20)
+```
++0x10 IsFiring BOOL // ★ enemy shooting now
++0x11 HasShot BOOL // just shot
++0x14 ShotIndex I4
++0x18 ShotTime R4 // when
+```
+
+### CharacterAimingModel (instance_size=0x20)
+```
++0x10 Aim R4 // aim amount (0-1)
++0x14 AimDirectionX R4 // ★ where aiming X
++0x18 AimDirectionY R4 // ★ where aiming Y
+```
+
+### CharacterReloadingModel (instance_size=0x28)
+```
++0x10 Weapon CLASS
++0x18 IsReloadingSelectedWeapon BOOL // ★ reloading
++0x19 IsBackgroundReloading BOOL
++0x1A IsReloadingBySingleBullet BOOL
++0x1C Progress R4 // ★ reload progress 0-1
++0x20 CastIndex I4
+```
+
+### IsHiddenModel (instance_size=0x18)
+```
++0x10 IsHidden BOOL // ★ hiding in bush/container
++0x11 HasOutsideVision BOOL
+```
+
+### CharacterControllerModel (instance_size=0xB0)
+```
++0x20 _state Reactive<CLS> // ground/air/water state
++0x58 HeightAboveWater R4
++0x68 MoveInput VT (Vec3) // movement input
++0x70 LookInput VT (Vec3) // look input
++0x7C InputVelocityDirection VT (Vec3)
++0x88 InputVelocityMagnitude R4 // ★ speed
++0x8C AirIntegratedVelocityY R4 // ★ vertical speed
++0xA4 JumpEvent BOOL
+```
+
+### SprintModel (instance_size=0x38)
+```
++0x10 _endTs Reactive<I8> // sprint end time
++0x18 _isActive Reactive<BOOL> // ★ sprint active
++0x20 _cooldownEndTs Reactive<I8> // cooldown end
++0x28 _transitionTime I8
++0x30 _cooldownTime I8
+```
+
+### CrouchModel (instance_size=0x28)
+```
++0x10 _isCrouching Reactive<BOOL> // ★ crouching
++0x18 _transitionEndTs Reactive<I8>
++0x20 _transitionTime I8
+```
+
+### RecoilModel (instance_size=0x18)
+```
++0x10 RecoilOffset VT (Vec2) // ★ X,Y recoil offset
+```
+
+### StateAnimationModel (instance_size=0x18)
+```
++0x10 TimeFalling R4 // ★ time in air
++0x14 State VT (enum) // animation state
+```
+
+### CharacterTransformModel (instance_size=0x28)
+Direct position/rotation (no Reactive wrapper).
+```
++0x10 X R4
++0x14 Y R4
++0x18 Z R4
++0x1C Pitch R4
++0x20 Yaw R4
++0x24 Roll R4
+```
+
+### DesiredYawModel (instance_size=0x18)
+```
++0x10 DesiredYaw R4 // ★ player's desired yaw
+```
+
+---
+
+## 4. Combat System
+
+### KnockoutModel (instance_size=0x90)
+Via BattleCharacterModel +0x2A0.
+
+```
++0x10 _endTs Reactive<I8> // knockout end time
++0x18 _knockoutPhase Reactive<CLS>
++0x20 _knockoutHitDirSectorIdx Reactive<I4>
++0x28 KillerId I4 // ★ killer entity ID
++0x30 KillerPublicId I8 // ★ killer public ID
++0x38 KillerNickname STRING // ★ killer name
++0x40 KillerClanTag STRING // ★ killer clan tag
++0x48 KillerRole CLASS // cop/robber
++0x50 Weapon CLASS // ★ weapon used
++0x58 Grenade CLASS // grenade (if applicable)
++0x60 Reason CLASS // death reason
++0x68 TargetRole CLASS
++0x70 IsSurrendered BOOL
++0x71 IsHandcuffing BOOL // ★ being handcuffed
++0x72 IsHandcuffed BOOL // ★ handcuffed
++0x78 Cops List<I4> // arresting cops
++0x84 _knockoutHitDirYawCache R4 // hit direction yaw
++0x88 _knockoutHitDirXCache R4 // hit direction X
++0x8C _knockoutHitDirZCache R4 // hit direction Z
+
+How to read:
+knockout = read_ptr(battlechar + 0x2A0)
+if knockout != 0:
+killer_name_ptr = read_ptr(knockout + 0x38)
+killer_name = read_string(killer_name_ptr)
+killer_clan = read_string(read_ptr(knockout + 0x40))
+is_handcuffed = read_bool(knockout + 0x72)
+```
+
+### KnockdownModel (instance_size=0x20)
+Via BattleCharacterModel +0x2D8.
+```
++0x10 _endTs Reactive<I8>
++0x18 _isKnockedForward Reactive<BOOL>
+```
+
+### RevivalModel (instance_size=0x28)
+Via BattleCharacterModel +0x2A8.
+```
++0x10 _revivalEndTsByInitiator Dict<I4, I8> // who is reviving + timer
++0x18 _reviveInitiators List<I4> // list of revivers
++0x20 _reviveEndTs Reactive<I8> // ★ revive timer
+```
+
+### ArrestTargetModel (instance_size=0x68)
+Via BattleCharacterModel +0x258.
+```
++0x10 _arrestState Reactive<CLS> // ★ arrest state enum
++0x18 _endTs Reactive<I8> // arrest end
++0x28 _copEntityId I4 // ★ arresting cop ID
++0x30 _copName STRING // ★ cop name
++0x38 _copClanTag STRING // ★ cop clan tag
++0x48 _handcuffingCops List<I4>
++0x60 Cops List<VT>
+
+How to read:
+arrest = read_ptr(battlechar + 0x258)
+cop_name = read_string(read_ptr(arrest + 0x30))
+```
+
+### ShotBlockedModel (instance_size=0x20)
+Via BattleModel +0x1C0.
+```
++0x10 BlockedPosition VT (Vec3) // where shot was blocked
++0x1C IsBlocked BOOL // ★ shot blocked
+```
+
+### ShotInputLockModel (instance_size=0x18)
+Via BattleModel +0x208.
+```
++0x10 IsShotInputTriggered BOOL
++0x11 IsLockedBySprint BOOL // ★ can't shoot: sprint
++0x12 IsLockedByReloading BOOL // ★ can't shoot: reload
++0x13 IsLockedByAimTransition BOOL // ★ can't shoot: aim
+```
+
+### ShotIntentionModel (instance_size=0x28)
+Via BattleModel +0x1F0.
+```
++0x10 IsSet BOOL
++0x18 Weapon CLASS
++0x20 IsFirstInQueue BOOL
+```
+
+### DamageImmuneModel (instance_size=0x18)
+Via BattleCharacterModel +0x2B0.
+```
++0x10 _immuneEndTs Reactive(Dict<CLS, I8>)
+```
+
+### MeleeAttackModel (instance_size=0x20)
+```
++0x10 _hitTs Reactive<I8>
++0x18 _surfaceHit Reactive<VT>
+```
+
+### PlayerRotationInputModel (instance_size=0x38)
+Via BattleModel +0x40.
+```
++0x10 _yaw R4 // ★ local player yaw
++0x14 _pitch R4 // ★ local player pitch
++0x18 _roll R4
++0x1C Rotation VT (Vec3)
++0x2C Look VT (Vec3)
+```
+
+### PlayerMovementInputModel (instance_size=0x18)
+Via BattleModel +0x48.
+```
++0x10 Move VT (Vec3) // ★ movement input vector
+```
+
+---
+
+## 5. Vehicle System
+
+### CarModel (instance_size=0x248)
+Full car entity, accessed via WEM car dict.
+
+```
++0x10 Id I4
++0x30 CharacterOwner CLASS // ★ owner character
++0x38 PartyOwner CLASS
++0x48 OwnerRole Reactive<CLS>
++0x50 ControlOwner CLASS // ★ who is driving
++0x78 Description CLASS→CarDescription
++0xC0 Transform CLASS→VehicleTransformModel
++0xC8 LinearVelocity CLASS // velocity
++0xE0 Seats CLASS→VehicleSeatsModel
++0xF0 Transmission CLASS
++0xF8 Engine CLASS→CarEngineModel
++0x128 HandBrake Reactive<BOOL>
++0x130 Burnout Reactive<BOOL>
++0x1C8 IsWarped Reactive<BOOL>
++0x1D0 SirenModel CLASS
++0x1D8 IsStuckInSurface Reactive<BOOL>
++0x1E0 IsHornEnabled Reactive<BOOL> // ★ horn on
++0x1F8 HasFreeCargoSlot Reactive<BOOL>
++0x200 HasCargo Reactive<BOOL> // ★ carrying cargo
++0x208 IsUnowned Reactive<BOOL>
++0x218 RadioStation CLASS
++0x230 IsHoodOpened Reactive<BOOL>
++0x238 UpgradesSlots CLASS
+```
+
+### HelicopterModel (instance_size=0x190)
+```
++0x10 Id I4
++0x48 Description CLASS→HelicopterDescription
++0x70 Transform CLASS→VehicleTransformModel
++0x78 LinearVelocity CLASS
++0x90 Seats CLASS→VehicleSeatsModel
++0x98 Engine CLASS→VehicleEngineModel
++0xD0 ControlOwner CLASS // ★ pilot
++0xD8 CharacterOwner CLASS // ★ owner
++0xE0 PartyOwner CLASS
++0x148 HasCargo Reactive<BOOL>
++0x188 IsRented Reactive<BOOL>
+```
+
+### CarEngineModel (instance_size=0x48)
+Via CarModel +0xF8.
+```
++0x10 IsOn BOOL // ★ engine running
++0x18 StartEngineTs I8
++0x20 FinishStartingEngineTs I8
++0x28 CurrentGear I4 // ★ gear (1,2,3...)
++0x2C GearShift BOOL // shifting
++0x30 RPM I4 // ★ engine RPM
++0x34 RoundSpeed I4 // rounded speed
++0x38 Speed R4 // ★ speed (m/s)
++0x3C Power R4 // ★ engine power
++0x40 HandBreak I4 // handbrake state
++0x44 TimePastFromMaxSpeed R4
+
+How to read:
+car = read_ptr(wem + car_dict_offset) // from WEM dict
+engine = read_ptr(car + 0xF8)
+speed = read_f32(engine + 0x38)
+rpm = read_i32(engine + 0x30)
+gear = read_i32(engine + 0x28)
+is_on = read_bool(engine + 0x10)
+```
+
+### VehicleEngineModel (instance_size=0x28)
+Used by helicopters.
+```
++0x10 _engineActive Reactive<BOOL>
++0x18 _engineStateChangeTs Reactive<I8>
++0x20 _settings CLASS
+```
+
+### VehicleTransformModel (instance_size=0x70)
+```
++0x10 _position Reactive<VT> // ★ Vec3 position
++0x18 _orientation Reactive<VT> // quaternion orientation
++0x38 _centerOfMassPosition VT (Vec3) // inline Vec3
+```
+
+### VehicleSeatsModel (instance_size=0x30)
+```
++0x10 _data List<CLS, CLS> // seat data list
++0x20 _transform CLASS
+```
+
+### VehicleSeatData (instance_size=0x30)
+```
++0x20 Occupied Reactive<BOOL> // ★ seat occupied
++0x28 EntityId Reactive<I4> // ★ who is sitting
+
+How to read seats:
+seats = read_ptr(car + 0xE0) // VehicleSeatsModel
+seat_data_list = read_ptr(seats + 0x10)
+// iterate list to get each VehicleSeatData
+// check Occupied reactive → +0x18 for bool
+// check EntityId reactive → +0x18 for entity ID
+```
+
+### InVehicleModel (instance_size=0x28)
+Via BattleCharacterModel +0x1D0. Tells if a character is in a vehicle.
+```
++0x10 _entityId Reactive<I4> // ★ vehicle entity ID
++0x18 _seatSlot Reactive<CLS> // seat enum
++0x20 _vehicleType Reactive<CLS> // car/helicopter
+```
+
+### CarDescription (instance_size=0xE8)
+```
++0xB8 AvailableOnStart BOOL
++0xBC CryptoCoinsPrice I4 // ★ price
++0xC0 CompensationCryptoCoins I4
++0xC4 ImprisonmentYearsReq I4 // ★ years needed
++0xC8 GroupType VT (enum)
++0xC9 IsHidden BOOL
+```
+
+### CarWheelModel (instance_size=0x48)
+```
++0x20 IsTouchGround Reactive<BOOL> // wheel on ground
+```
+
+---
+
+## 6. World Entities
+
+### WorldEntitiesModel (WEM)
+Central dict-based entity manager. Each entity type stored in Dict<int, Model>.
+
+```
++0x28 _characters Dict<int, BattleCharacterModel>
++0x48 _cars Dict<int, CarModel>
++0x60 _helicopters Dict<int, HelicopterModel>
++0x80 _grenades Dict<int, GrenadeModel>
++0x98 _containers Dict<int, ContainerModel>
++0xC8 _doors Dict<int, DoorModel>
++0xE0 _vigilantNpcs Dict<int, VigilantNpcModel>
++0xF8 _cameras Dict<int, CameraModel>
++0x110 _hideObjects Dict<int, HideObjectModel>
++0x128 _lootObjects Dict<int, LootObjectModel>
++0x150 _plots Dict<int, PlotModel>
++0x170 _locationEvents Dict<int, LocationEventModel>
++0x188 _pointsOfInterest Dict<int, PointOfInterestModel>
++0x1A0 _soundMarkerModels Dict<int, SoundMarkerModel>
++0x1B0 _cashLootNodes Dict<int, CashLootNodeModel>
+```
+
+### GrenadeModel (instance_size=0x90)
+```
++0x10 Id I4
++0x18 Description CLASS→GrenadeDescription
++0x30 Transform CLASS // ★ position/rotation
++0x48 FlyPhysics CLASS
++0x50 TriggerTimerEndTs Reactive<I8> // ★ when it explodes
++0x60 PeriodsCounter Reactive<I4> // smoke/gas periods
++0x68 RemoveTs Reactive<I8>
++0x70 Owner CLASS // ★ who threw it
+```
+
+### GrenadeDescription (instance_size=0x58)
+```
++0x20 TriggerTimer I8 // time to detonate
++0x28 PeriodsCount I4 // smoke periods
++0x2C PeriodDuration I4
++0x30 InstantDamage CLASS // damage object
++0x38 SpecialEffectsRadius R4 // ★ effect radius
++0x3C InstantBlindEffect BOOL // ★ is flash?
++0x3D IsPeriodSmokeEffect BOOL // ★ is smoke?
++0x40 PeriodDamageEffect I4
++0x50 IsMustSleepOnTrigger BOOL // KO grenade
++0x51 IsPeriodDamageEffect BOOL // gas grenade
+```
+
+### ContainerModel (instance_size=0x58)
+```
++0x10 Id I4
++0x18 Description CLASS
++0x20 InteractPositionModel CLASS // interact pos
++0x28 PositionModel CLASS // ★ position
++0x30 UnlockState Reactive<CLS> // ★ locked/unlocked
++0x38 IsEmpty Reactive<BOOL> // ★ empty?
++0x40 DrillEndTs Reactive<I8> // ★ drill timer
++0x50 DrillInitiatorEntityId List<I4> // who is drilling
+```
+
+### LootObjectModel (instance_size=0x18+)
+```
++0x10 _isTaken Reactive<BOOL> // ★ already looted
++0x18 _item Reactive<CLS> // the item
++0x20 Description CLASS→InventoryItemDescription
+```
+
+### CashLootNodeModel (instance_size=0x20)
+```
++0x10 _cashAmountData Reactive<I4> // ★ cash amount
++0x18 Description CLASS
+```
+
+### DoorModel (instance_size=0x98)
+```
++0x30 State CLASS // ★ open/closed
++0x38 Position CLASS
++0x48 OpenCloseRequestModel CLASS
++0x60 ShotEvents CLASS // bullet holes
++0x68 BreakEvents CLASS // breaching
+```
+
+### HideObjectModel (instance_size=0x20)
+```
++0x10 _entityId I4
++0x18 Description CLASS
+```
+
+### LootNodeModel (instance_size=0x38)
+```
++0x10 Description CLASS
++0x20 UnlockState Reactive<CLS> // locked/open
++0x30 IsEmptyModel Reactive<BOOL> // ★ already looted
+```
+
+---
+
+## 7. Player Economy & Progression
+
+### PlayerBattleModel (instance_size=0x338, 102 fields)
+Access: BattleEntitiesModel+0x18, or BattleCharacterModel+0x260.
+
+```
++0x10 Data CLASS→PlayerBattleData (0x350)
++0x20 Vehicles CLASS // party vehicles
++0x28 LastKnockoutTickIndex Reactive<I4>
++0x30 LastKillTickIndex Reactive<I4> // ★ last kill tick
++0x38 MapMarkModel CLASS // map mark
++0x50 PingMarkModel CLASS // ping mark
++0x60 IsVehicleTrunkEmpty Reactive<BOOL>
++0x70 SuicideTs Reactive<I8>
++0x80 CryptoCoinsModel CLASS // ★ crypto balance
++0x88 CoinsModel CLASS→CoinsModel // ★ coins balance
++0x90 CoinsAccessModel CLASS // bank access
++0x98 VipModel CLASS→VipModel // VIP status
++0xA0 DeathModel CLASS // death info
++0xB0 MovePlotCooldownEndTs Reactive<I8>
++0xC8 GetLocationClanConquestCooldown Reactive<I8>
++0x128 BattlePassModel CLASS→BattlePassModel
++0x130 BattlePassAwards CLASS // BP rewards
++0x160 RespawnCooldownEndTs Reactive<I8> // ★ respawn timer
++0x168 RoleDeathStreaksModel CLASS
++0x178 CrimesModel CLASS→CrimesModel // ★ crimes committed
++0x180 ImprisonmentYears CLASS // ★ prison years
++0x188 ClaimedImprisonmentYears CLASS
++0x190 PrisonEnterType Reactive<CLS>
++0x1C8 BattlePassPoints CLASS→BattlePassPointsModel
++0x1D8 TutorialStep Reactive<CLS>
++0x230 RobberAuthorityModel CLASS→RobberAuthorityModel
++0x278 WantedPoints Reactive<I4> // ★ wanted level
++0x280 CopCryBuffEndTs Reactive<I8>
++0x288 CopSirenBuffEndTs Reactive<I8>
++0x290 CopSirenBuffTargetCarId Reactive<I4>
++0x2C0 CharacterLaundering CLASS
++0x2D0 PersonalRepositoryEID Reactive<I4>
++0x308 MailboxModel CLASS→MailboxModel
++0x318 AchievementsModel CLASS→AchievementsModel
++0x330 LastRoleChangeDataModel CLASS
+
+How to read coins:
+pbm = read_ptr(battle_entities + 0x18) // PlayerBattleModel
+coins_model = read_ptr(pbm + 0x88) // CoinsModel
+coins_reactive = read_ptr(coins_model + 0x10)
+coins_value = read_i32(coins_reactive + 0x18)
+```
+
+### PlayerBattleData (instance_size=0x350, 103 fields)
+Server-synced data for the local player. Access: PlayerBattleModel+0x10.
+
+```
++0x20 LastKillTickIndex Reactive<I4>
++0x30 CopName Reactive<STR> // ★ cop identity
++0x38 CopClanTag Reactive<STR>
++0x40 CopPublicId Reactive<I8>
++0x58 HasMark Reactive<BOOL> // ★ map mark placed
++0x60 MarkX Reactive<R4> // ★ mark position
++0x68 MarkY Reactive<R4>
++0x70 MarkZ Reactive<R4>
++0x80 PingMarkX Reactive<R4> // ★ ping position
++0x88 PingMarkY Reactive<R4>
++0x90 PingMarkZ Reactive<R4>
++0x98 PingMarkTs Reactive<I8>
++0xA0 PingMarkType Reactive<CLS>
++0xB8 CryptoCoins Reactive<I4> // ★ crypto balance
++0xC0 Coins Reactive<I4> // ★ coin balance
++0xC8 BankAccount Reactive<BOOL> // ★ has bank
++0xE8 DeathTs Reactive<I8> // ★ death time
++0xF0 KillerName Reactive<STR> // ★ who killed you
++0xF8 KillerPublicId Reactive<I8>
++0x100 KillerClanTag Reactive<STR>
++0x108 DeathReason Reactive<CLS> // ★ how you died
++0x118 VehicleType Reactive<CLS> // current vehicle type
++0x120 VehicleX Reactive<I4> // vehicle position
++0x128 VehicleZ Reactive<I4>
++0x1A8 RespawnCooldownEndTs Reactive<I8> // ★ respawn timer
++0x1C0 ImprisonmentYears Reactive<I4> // ★ prison years
++0x1C8 ClaimedImprisonmentYears Reactive<I4>
++0x240 CopSalary Reactive<I4> // ★ cop salary
++0x248 HoldingCellReleaseTs Reactive<I8> // ★ jail release
++0x250 RobberAuthorityPoints Reactive<I4> // ★ authority points
++0x2F8 VipEndTs Reactive<I8> // ★ VIP expiry
++0x300 Mailbox CLASS
++0x318 Achievements CLASS
++0x338 BattlePassPoints CLASS
++0x348 BattlePasses CLASS
+
+How to read death info:
+pbd = read_ptr(pbm + 0x10) // PlayerBattleData
+death_ts_reactive = read_ptr(pbd + 0xE8)
+death_ts = read_i64(death_ts_reactive + 0x18)
+killer_reactive = read_ptr(pbd + 0xF0)
+killer_name = read_string(read_ptr(killer_reactive + 0x18))
+```
+
+### CoinsModel (instance_size=0x20)
+```
++0x10 _coinsData Reactive<I4> // current coins
++0x18 _maxCount I4 // max coins
+```
+
+### VipModel (instance_size=0x18)
+```
++0x10 _endTs Reactive<I8> // VIP expiry
+```
+
+### CrimesModel (instance_size=0x20)
+```
++0x10 KillsCount CLASS // ★ kills committed
++0x18 ExchangedCargoCount CLASS // cargo traded
+```
+
+### RobberAuthorityModel (instance_size=0x30)
+```
++0x10 _points Reactive<I4> // ★ authority points
++0x18 _maxPoints I4
++0x20 AuthorityLevelUpTs I8
+```
+
+### ImprisonmentYearsModel (instance_size=0x18)
+```
++0x10 _value Reactive<I4> // ★ prison years
+```
+
+### BattlePassPointsModel (instance_size=0x20)
+```
++0x10 _points Reactive<I4> // ★ BP points
++0x18 _battlePass Reactive<CLS>
+```
+
+### RouletteModel (instance_size=0x38)
+```
++0x20 Phase Reactive<CLS> // game phase
++0x28 PhaseEndTs Reactive<I8> // phase timer
++0x30 WinningNumber Reactive<I4> // ★ winning number!
+```
+
+---
+
+## 8. Party & Social
+
+### PartyModel (instance_size=0xA0)
+Access: GlobalModel+0xC8 → PartyModel.
+```
++0x10 _partyData CLASS→PartyData (0x70)
++0x18 _partyInviteModels Dict<CLS,CLS> // outgoing invites
++0x20 _partyIncomingInvites Dict<CLS,CLS> // incoming invites
++0x28 _partyMemberModels Dict<CLS,CLS> // ★ member models
++0x38 _actualPartyMemberModels Dict<I8,CLS> // ★ members by pub ID
++0x60 HasParty BOOL // ★ in a party
++0x61 IsAllMembersInRealm BOOL
++0x64 MembersInLocationCount I4 // ★ members in area
++0x68 PlayerPartyModel CLASS
++0x88 Vehicles CLASS // ★ party vehicles
+
+How to read party members:
+party = read_ptr(global_model + 0xC8)
+members_dict = read_ptr(party + 0x38)
+// iterate Dict<I8, CLS> → PartyMemberModel per PublicId
+```
+
+### PartyData (instance_size=0x70)
+```
++0x28 Members Dict<CLS,CLS> // ★ member data
++0x30 IsReadyCheck Reactive<BOOL> // ★ ready check active
++0x40 ReadyCheckEndTs Reactive<I8> // ★ ready check timer
++0x68 Chat CLASS // ★ party chat
+```
+
+### PartyMemberModel (instance_size=0x48)
+```
++0x18 PositionModel CLASS (X,Y,Z R4) // ★ member position
++0x20 RotationModel CLASS
++0x28 VehiclePositionModel CLASS
++0x30 _characterInfo CLASS
++0x38 _battlePartyMemberData CLASS→BattlePartyMemberData
++0x40 Index I4
+```
+
+### BattlePartyMemberData (instance_size=0x138)
+Full state of each party member. All fields are Reactive (use GEN read pattern).
+
+```
++0x20 X Reactive // ★ position X
++0x28 Y Reactive // ★ position Y
++0x30 Z Reactive // ★ position Z
++0x38 RySector Reactive // rotation
++0x40 EntityId Reactive // ★ entity ID
++0x48 PublicId Reactive // public ID
++0x50 Health Reactive // ★ health
++0x58 Armor Reactive // ★ armor
++0x60 EquipArmorItem Reactive
++0x68 PublicRoleDescription Reactive // role
++0x70 HideObjectEntityId Reactive // hiding?
++0x78 ArrestTs Reactive // arrested time
++0x80 ArrestState Reactive // arrest state
++0x98 KnockoutEndTs Reactive // ★ KO timer
++0xA0 KnockoutPhase Reactive
++0xA8 ReviveEndTs Reactive // ★ revive timer
++0xB0 InVehicleSeatSlot Reactive // ★ vehicle seat
++0xB8 InVehicleType Reactive // vehicle type
++0xC0 InVehicleEntityId Reactive // ★ vehicle ID
++0xC8 HasMark Reactive // map mark?
++0xD0 MarkX Reactive // mark position
++0xD8 MarkY Reactive
++0xE0 MarkZ Reactive
++0xE8 PingMarkType Reactive // ping type
++0xF0 PingMarkX Reactive // ★ ping X
++0xF8 PingMarkY Reactive // ★ ping Y
++0x100 PingMarkZ Reactive // ★ ping Z
++0x108 PingMarkTs Reactive // ping time
++0x118 SurrenderTs Reactive
++0x120 ImmuneEndTs Reactive
++0x130 IsCopRewardBoxEmpty Reactive
+
+How to read party member health:
+party = read_ptr(game + 0xC0)
+members_list = read_ptr(party + 0x28)
+items = read_ptr(members_list + 0x10)
+count = read_i32(members_list + 0x18)
+for i in range(count):
+member = read_ptr(items + 0x20 + i*8)
+bpmd = read_ptr(member + 0x38)
+health_reactive = read_ptr(bpmd + 0x50)
+health = read_i32(health_reactive + 0x18)
+```
+
+### ClanModel (instance_size=0x100)
+```
++0x10 BattleBets Reactive
++0x30 _clanData CLASS
++0x68 RegionUserClanModel CLASS
+```
+
+---
+
+## 9. Environment & Security
+
+### VigilantNpcModel (instance_size=0x88)
+Security NPCs that call police.
+```
++0x10 _state Reactive<CLS> // ★ NPC state
++0x18 _progress Reactive<I4> // ★ alert progress
++0x20 _callTs Reactive<I8> // call timestamp
++0x38 CallCooldownTs I8
++0x40 EndAlarmTs I8 // ★ alarm end time
++0x48 LocationNpcDescription CLASS
++0x58 CriminalIds List<I4> // ★ detected criminals
++0x60 HasCopsInsideZone BOOL // cops nearby?
++0x64 CallCharacterInitiator I4
++0x80 HandsUpEndTs I8
+```
+
+### CameraModel (instance_size=0x48)
+Security cameras.
+```
++0x10 _isBroken Reactive<BOOL> // ★ camera broken
++0x18 _progress Reactive<I4> // detection progress
++0x20 _alarmTs Reactive<I8> // alarm timestamp
++0x28 Description CLASS
++0x38 ZoneTriggerBodies List<VT> // detection zone
++0x40 AlarmInitiatorEntityId I4 // who triggered
+
+How to read:
+cam_dict = read_ptr(wem + 0xF8)
+count = read_i32(cam_dict + 0x20)
+entries = read_ptr(cam_dict + 0x18)
+for i in range(count):
+cam = read_ptr(entries + 0x30 + i*0x18)
+is_broken = read_bool(read_ptr(cam + 0x10) + 0x18)
+progress = read_i32(read_ptr(cam + 0x18) + 0x18)
+```
+
+### SecurityAlarmModel (instance_size=0x30)
+```
++0x10 _alarmTs Reactive<I8> // alarm time
++0x18 _isAlarm Reactive<BOOL> // ★ alarm active
++0x20 _isHacked Reactive<BOOL> // ★ hacked!
++0x28 Description CLASS
+```
+
+### MetalDetectorModel (instance_size=0x40)
+```
++0x10 Id I4
++0x14 DetectAreaBodyId VT
++0x20 Description CLASS
++0x28 IsSignal Reactive<BOOL> // ★ detecting!
+```
+
+### PlotModel (instance_size=0xC0)
+Player base/plot.
+```
++0x18 Id I4
++0x28 PlotDescription CLASS
++0x48 ArchitectTable CLASS
++0x58 MainBuilding CLASS
++0x68 CompoundWall CLASS
++0x78 Outbuildings List<CLASS>
++0x80 MainBuildingLoot CLASS
+```
+
+### HoldingCellModel (instance_size=0x48)
+Prison cells.
+```
++0x10 Id I4
++0x18 Description CLASS
++0x30 SpawnPointInside CLASS
++0x38 SpawnPointOutside CLASS
++0x40 LastReleaseTs Reactive<I8>
+```
+
+### BollardModel (instance_size=0x28)
+```
++0x10 _state Reactive<CLS> // up/down
++0x18 _cooldownTs Reactive<I8>
+```
+
+---
+
+## 10. Sound & Events
+
+### SoundMarkerModel (instance_size=0x30)
+Sound events on the map. Via WEM +0x1A0 dict.
+
+```
++0x10 Marker VT (enum) // ★ sound type
++0x14 Position VT (Vec3) // ★ X,Y,Z position
++0x20 ForceRemove BOOL
++0x21 Loop BOOL // looping sound
++0x24 EndLifeTime R4 // ★ time left
++0x28 ShowTime R4 // display duration
+
+How to read sound radar:
+sound_dict = read_ptr(wem + 0x1A0)
+count = read_i32(sound_dict + 0x20)
+entries = read_ptr(sound_dict + 0x18)
+for i in range(count):
+marker = read_ptr(entries + 0x30 + i*0x18)
+type = read_i32(marker + 0x10) // sound type enum
+x = read_f32(marker + 0x14)
+y = read_f32(marker + 0x18)
+z = read_f32(marker + 0x1C)
+lifetime = read_f32(marker + 0x24)
+```
+
+### LocationEventModel (instance_size=0x60)
+Special map events (cargo deliveries, etc).
+```
++0x10 HasEvent BOOL // ★ event active
++0x18 Description CLASS
++0x20 PlayerRole CLASS
++0x28 StartEventTime I8 // ★ start time
++0x30 EndEventTime I8 // ★ end time
++0x38 EndPrepareTime I8
++0x40 EventPositions List<VT> // ★ event positions
++0x48 Marker VT (enum) // map marker type
++0x58 CreateStartNotification BOOL
++0x5C EntityId I4
+```
+
+### LocationEventDescription
+```
++0x20 EventTime I8 // event duration
++0x28 PrepareTime I8
++0x30 CargoInteractionTime I8 // cargo interact time
+types: CargoDelivery, TakeCargo, UnlockContainer
+```
+
+### PointOfInterestModel (instance_size=0x40)
+```
++0x10 _cooldownEndTs Reactive<I8>
++0x18 _damageSoundToggle Reactive<BOOL> // ★ damage sound
++0x20 _itemSoundToggle Reactive<BOOL> // ★ item sound
++0x38 Description CLASS
+```
+
+---
+
+## 11. UI & Map
+
+### BattleCameraModel (instance_size=0x68)
+Via BattleModel +0x358.
+```
++0x10 Position VT (Vec3) // ★ camera XYZ
++0x1C Orientation VT (Quat) // camera rotation
++0x2C LookAtCameraOrientation VT (Quat)
++0x3C Forward VT (Vec3) // ★ forward vector
++0x48 Right VT (Vec3)
++0x54 Up VT (Vec3)
++0x60 DistanceToFollowTarget R4 // camera distance
+```
+
+### MapMarkersModel (instance_size=0x38)
+```
++0x10 _newMarkers List<CLS>
++0x18 _removeMarkers List<CLS>
++0x20 Markers List<CLS>
++0x28 StaticMarkerViews Dict<CLS, VT>
++0x30 DynamicMarkerViews Dict<CLS, VT>
+```
+
+### BattleInputModel (instance_size=0xF8)
+Via BattleModel +0x50. Local player input state.
+```
++0x10 _moveDirection VT (Vec3) // movement direction
++0x18 _lookDirection VT (Vec3) // look direction
++0x30 _targetAiming BOOL // aiming input
++0x34 IsShot BOOL // shot input
++0x35 IsFirstShotInQueue BOOL
++0x48 SprintInput CLASS
++0x50 IsWeaponReload BOOL // reload input
++0x58 CrouchInput CLASS
++0x60 IsJump BOOL // jump input
++0xD8 IsSurrenderCommandInput BOOL
++0xD9 IsInteractInput BOOL
++0xDA IsCarHornInput BOOL
++0xDB IsCarBurnoutInput BOOL
++0xDC IsMeleeAttackInput BOOL
++0xDD IsDropCargoInput BOOL
+```
+
+### TimeModel (instance_size=0x90)
+```
++0x10 ServerTickPeriod I4 // tick rate (ms)
++0x48 RttSmoothValue CLASS // ★ RTT/latency
++0x50 ServerStartTs I8
++0x58 ServerNow CLASS // ★ server time
++0x70 LastServerUpdateTs I8
+```
+
+### ZoomModel (instance_size=0x18)
+```
++0x10 Zoom R4 // ★ current zoom level
+```
+
+### CharacterCustomizationModel (instance_size=0x48)
+```
++0x10 IsBagVisible BOOL
++0x12 IsMaskVisible BOOL
++0x15 IsNaked BOOL
++0x1C TattooGrade I4
++0x20 ConstrictionProgress R4
+```
+
+---
+
+## 12. Weapon & Item System
+
+### WeaponDescription (instance_size=0xC8)
+```
++0x20 ShotCooldown I8 // ★ fire rate (ticks)
++0x28 Damage CLASS→WeaponDamage
++0x30 Range R4 // ★ max range
++0x34 SquaredRange R4
++0x38 HeadDamageModifier R4 // ★ headshot multiplier
++0x3C Magazine I4 // ★ mag capacity
++0x40 ReloadPrecastTime I8 // pre-reload time
++0x48 ReloadCastTime I8 // ★ reload duration
++0x60 AimingInTime I8 // ADS time
++0x68 AimingOutTime I8
++0x70 SpreadFunc CLASS→WeaponSpread
++0xC0 IsAutomatic BOOL // ★ auto/semi
++0xC1 IsPistolPose BOOL
+```
+
+### WeaponDamage
+```
++0x10 Intervals List<WeaponDamageInterval>
++0x1C MaxDamageDistance R4
++0x20 MaxDamage I4 // ★ max damage
++0x24 MaxRange R4
+```
+
+### WeaponDamageInterval
+```
++0x10 Length R4 // interval range
++0x14 Damage I4 // damage at this range
+```
+
+### WeaponSpread
+```
++0x10 MovingStand CLASS // spread while moving+standing
++0x18 MovingCrouch CLASS // spread while moving+crouching
++0x20 StillStand CLASS // spread while still+standing
++0x28 StillCrouch CLASS // spread while still+crouching
++0x30 Aimed CLASS // spread while ADS
++0x38 InAir CLASS // spread while airborne
++0x40 ShotInc R4 // ★ per-shot spread increase
++0x44 TickDec R4 // ★ per-tick spread decrease
+```
+
+### InventoryItemDescription (instance_size=0x1E8)
+```
++0x20 Type VT (enum) // item type
++0x24 CellsSize VT // inventory size
++0x2C StackSize I4 // max stack
++0x30 Rarity VT (enum) // ★ rarity tier
++0x34 IsStackable BOOL
++0x48 ArmorFunc CLASS→ArmorDescription
++0x50 WeaponFunc CLASS→WeaponDescription
++0x58 InventoryLines I4
++0x5C IsBackpack BOOL
++0x60 PocketCount I4
++0x64 IsBelt BOOL
++0x68 AmmoFunc CLASS→AmmoDescription
++0x70 IsKey BOOL
++0x90 Durability I4
++0x94 HasDurability BOOL
++0x95 IsSellAvailable BOOL
++0xBC CryptoCoinsPrice I4 // vehicle price
+```
+
+### ArmorDescription
+```
++0x20 SegmentsCount I4 // ★ armor segments
++0x24 BlockingRate R4 // ★ block rate (0-1)
+```
+
+### CargoDescription (instance_size=0x88)
+```
++0x20 Rare VT (enum) // ★ cargo rarity
++0x28 TakeTime I8
++0x30 ArrestCoinsReward I4 // ★ arrest reward
++0x34 ExchangeCoinsReward I4 // ★ exchange reward
++0x48 CarryType VT (enum)
++0x4C ExchangeCumulativePoints I4
++0x50 ExchangeTime I8 // exchange duration
+```
+
+### EquipSlotModel (instance_size=0x28)
+```
++0x10 Description CLASS→EquipSlotDescription
++0x18 ItemModel CLASS // ★ equipped item
++0x20 DurabilityModel CLASS // item durability
+```
+
+### EquipSlotDescription (instance_size=0x48)
+Enum-like slots:
+```
++0x08 Vest CLASS
++0x10 Backpack CLASS
++0x18 Belt CLASS
++0x20 Weapon0 CLASS // primary weapon slot
++0x28 Weapon1 CLASS // secondary weapon slot
+```
+
+### InventorySlotModel (instance_size=0x40)
+```
++0x10 Description CLASS
++0x18 ItemModel CLASS // the item
++0x20 StackModel CLASS // stack count
++0x28 AmmoModel CLASS // ammo in weapon
++0x30 DurabilityModel CLASS
++0x38 CumulativePointsModel CLASS
+```
+
+---
+
+## 13. Feature Implementation Guide
+
+### Reading Any Entity from WEM
+```
+Step 1: Get WEM pointer
+battle_model = read_ptr(game + 0xB8) // → BattleHost → BattleModel
+wem = read_ptr(battle_model + 0x518)
+
+Step 2: Get entity dict
+char_dict = read_ptr(wem + 0x28) // characters
+car_dict = read_ptr(wem + 0x48) // cars
+
+Step 3: Iterate dict
+count = read_i32(dict + 0x20)
+entries = read_ptr(dict + 0x18)
+for i in range(count):
+key = read_i32(entries + 0x28 + i*0x18) // entity ID
+value = read_ptr(entries + 0x30 + i*0x18) // entity model ptr
+```
+
+### Reading Character Combat State
+```
+char = get_from_dict(wem + 0x28, entity_id)
+data = read_ptr(char + 0x10) // BattleCharacterData
+common = read_ptr(data + 0x20) // CommonData
+public = read_ptr(data + 0x30) // PublicData
+
+// Is this character firing?
+is_firing_reactive = read_ptr(common + 0x68)
+is_firing = read_bool(is_firing_reactive + 0x18)
+
+// Is dead?
+is_dead_reactive = read_ptr(common + 0xE0)
+is_dead = read_bool(is_dead_reactive + 0x18)
+
+// What weapon are they using?
+item_reactive = read_ptr(common + 0xB8)
+item_in_hands = read_ptr(item_reactive + 0x18) // → class ptr
+
+// Shot direction (from PublicData)
+shot_dir_reactive = read_ptr(public + 0x28)
+shot_dir_vec3 = read_vec3(shot_dir_reactive + 0x18)
+```
+
+### Reading Vehicle Speed
+```
+car = get_from_dict(wem + 0x48, car_entity_id)
+engine = read_ptr(car + 0xF8) // CarEngineModel
+speed_mps = read_f32(engine + 0x38) // m/s
+speed_kph = speed_mps * 3.6
+rpm = read_i32(engine + 0x30)
+gear = read_i32(engine + 0x28)
+```
+
+### Reading Sound Radar
+```
+sound_dict = read_ptr(wem + 0x1A0)
+count = read_i32(sound_dict + 0x20)
+entries = read_ptr(sound_dict + 0x18)
+for i in range(count):
+sm = read_ptr(entries + 0x30 + i*0x18)
+type = read_i32(sm + 0x10) // marker type enum
+pos_x = read_f32(sm + 0x14) // Vec3 inline at +0x14
+pos_y = read_f32(sm + 0x18)
+pos_z = read_f32(sm + 0x1C)
+lifetime = read_f32(sm + 0x24)
+```
+
+### Reading Knockout Info
+```
+ko_model = read_ptr(battlechar + 0x2A0)
+if ko_model != 0:
+// These are direct fields (not Reactive)
+killer_id = read_i32(ko_model + 0x28)
+killer_name = read_string(read_ptr(ko_model + 0x38))
+killer_clan = read_string(read_ptr(ko_model + 0x40))
+is_handcuffed = read_bool(ko_model + 0x72)
+// Hit direction cache
+hit_yaw = read_f32(ko_model + 0x84)
+hit_x = read_f32(ko_model + 0x88)
+hit_z = read_f32(ko_model + 0x8C)
+```
+
+### Reading Party Members
+```
+party = read_ptr(game + 0xC0)
+has_party = read_bool(party + 0x60)
+if has_party:
+members_list = read_ptr(party + 0x28)
+items = read_ptr(members_list + 0x10)
+count = read_i32(members_list + 0x18)
+for i in range(count):
+member = read_ptr(items + 0x20 + i*8)
+bpmd = read_ptr(member + 0x38)
+// All fields in BPMD are Reactive — dereference +0x18
+health = read_i32(read_ptr(bpmd + 0x50) + 0x18)
+armor = read_i32(read_ptr(bpmd + 0x58) + 0x18)
+x = read_f32(read_ptr(bpmd + 0x20) + 0x18)
+y = read_f32(read_ptr(bpmd + 0x28) + 0x18)
+z = read_f32(read_ptr(bpmd + 0x30) + 0x18)
+```
+
+### Reading Security Systems
+```
+// Cameras
+cam_dict = read_ptr(wem + 0xF8)
+for each camera:
+is_broken = read_bool(read_ptr(cam + 0x10) + 0x18)
+progress = read_i32(read_ptr(cam + 0x18) + 0x18)
+
+// Alarms (from LocationDescription)
+is_alarm = read_bool(read_ptr(alarm + 0x18) + 0x18)
+is_hacked = read_bool(read_ptr(alarm + 0x20) + 0x18)
+```
+
+---
+
+## 14. Priority Matrix
+
+### TIER S — High Impact, Proven Feasible
+| # | Feature | Key Offsets | Complexity |
+|---|---------|-------------|------------|
+| 1 | Grenade Tracker + Flash Alert | WEM+0x80, GrenadeDesc+0x38/3C/3D | Medium |
+| 2 | Knockout Kill Info | KnockoutModel+0x38/40/50 | Low |
+| 3 | Vehicle Speedometer | CarEngine+0x38/30/28 | Low |
+| 4 | Weapon Stats HUD | WeaponDesc+0x20-0xC0 | Medium |
+| 5 | Party Health Overlay | BPMD+0x50/58/20/28/30 | Medium |
+| 6 | Enemy Fire Detection | CommonData+0x68 (IsFiring) | Low |
+| 7 | Sound Radar | WEM+0x1A0, SoundMarker+0x14 | Medium |
+
+### TIER A — High Impact
+| # | Feature | Key Offsets |
+|---|---------|-------------|
+| 8 | Security Camera Overlay | WEM+0xF8, CameraModel |
+| 9 | NPC Alert Radar | WEM+0xE0, VigilantNpc+0x18 |
+| 10 | Vehicle Occupant Info | VehicleSeatData+0x20/28 |
+| 11 | Player Economy HUD | PBM+0x80/88/278 |
+| 12 | Loot Rarity Overlay | ItemDesc+0x30 |
+| 13 | Recoil Display | RecoilModel+0x10 |
+| 14 | Arrest Status Overlay | ArrestTarget+0x10/30 |
+| 15 | Reload Detection | CharReloading+0x18/1C |
+
+### TIER B — Medium Impact
+| # | Feature | Key Offsets |
+|---|---------|-------------|
+| 16 | Alarm/Hack Status | SecurityAlarm+0x18/20 |
+| 17 | Container Drill Timer | Container+0x38/40 |
+| 18 | Sprint/Crouch State | CommonData+0x88/A8 |
+| 19 | Immune Timer | CommonData+0x200 |
+| 20 | Blinded Detection | CommonData+0x1C8 |
+| 21 | Server Info | TimeModel+0x10/48 |
+| 22 | Party Radar | BPMD+0x20-0x30 |
+| 23 | Cash Loot Tracker | CashLootNode+0x10 |
+
+### TIER C — Utility / Niche
+| # | Feature | Key Offsets |
+|---|---------|-------------|
+| 24 | Location Events | WEM+0x170, LocEvent+0x10/28/30 |
+| 25 | Door State Overlay | DoorModel+0x30 |
+| 26 | Metal Detector Overlay | MetalDetector+0x28 |
+| 27 | Roulette Number | Roulette+0x30 |
+| 28 | Fall Damage Predict | PrivateData+0x168/170 |
+| 29 | Equipment Info | EquipSlot+0x18 |
+| 30 | Customization Info | CharCustomization |
+
+**Total: 30 features mapped with complete offsets and read chains.**
+
+---
+
+## 15. Network & Connection
+
+### NetworkConnectionStatusModel (instance_size=0x28)
+Via BattleModel +0x218. Live network quality metrics.
+
+```
++0x10 LostPacket R4 // ★ packet loss rate
++0x14 LostInput R4 // ★ input loss rate
++0x18 Ping I8 // ★ current ping (ms)
++0x20 HasConnection BOOL // ★ connected to server
+
+How to read:
+net_status = read_ptr(battle_model + 0x218)
+ping_ms = read_i64(net_status + 0x18)
+packet_loss = read_f32(net_status + 0x10)
+has_connection = read_bool(net_status + 0x20)
+```
+
+### BattleConnectionModel (instance_size=0x38)
+Session connection details.
+```
++0x10 _sessionGuid Reactive<OBJECT>
++0x18 _host Reactive<STR> // server host
++0x20 _port Reactive<I4> // server port
++0x28 _token Reactive<STR> // auth token
++0x30 _entityId Reactive<I4> // ★ my entity ID
+```
+
+### TimeModel (instance_size=0x90)
+Via BattleModel +0x38.
+```
++0x10 ServerTickPeriod I4 // tick rate (ms)
++0x48 RttSmoothValue CLASS // ★ smoothed RTT
++0x50 ServerStartTs I8
++0x58 ServerNow CLASS // ★ server time
++0x70 LastServerUpdateTs I8
+```
+
+---
+
+## 16. Death & Respawn
+
+### DeathScreenModel (instance_size=0x68)
+Via BattleModel +0x220. Shown on death.
+
+```
++0x18 Type VT (enum) // death type
++0x20 CooldownEndTs I8 // ★ respawn cooldown end
++0x28 SoftAutoRespawnTs I8 // auto-respawn time
++0x30 ForceAutoRespawnTs I8 // forced auto-respawn
++0x38 ShowState VT (enum)
++0x40 Buttons OBJECT
++0x50 NeedClientAutoRespawnMessage BOOL
++0x51 WithUnitedCooldown BOOL
++0x52 IsContextOpen BOOL
++0x53 IsSurrenderedOnDeath BOOL // ★ surrendered before death
++0x58 KillerPublicId I8 // ★ killer public ID
++0x60 KillerNickname STR // ★ killer name
+
+How to read:
+death_screen = read_ptr(battle_model + 0x220)
+killer_name = read_string(read_ptr(death_screen + 0x60))
+killer_id = read_i64(death_screen + 0x58)
+respawn_cooldown = read_i64(death_screen + 0x20)
+```
+
+### DeathStreakModel (instance_size=0x30)
+Tracks consecutive deaths for respawn penalty.
+```
++0x10 _role CLASS
++0x18 _maxRespawnCooldownIndex I4
++0x20 _lastDeathTs I8 // last death timestamp
++0x28 _deathStreakLength I4 // ★ consecutive deaths
+```
+
+---
+
+## 17. Clan Battle System
+
+### ClanBattleModel (instance_size=0x50)
+Via BattleModel +0x3D0. Clan wars state.
+
+```
++0x10 _teams Dict<CLS,CLS> // team lookup
++0x18 ConquestObjectTypeModel Reactive<CLS> // object type
++0x20 ConquestSectorModel Reactive<CLS> // sector
++0x28 Attacker CLASS // ★ attacking clan
++0x30 Defender CLASS // ★ defending clan
++0x38 Phase CLASS // ★ battle phase
++0x40 FlagCapture CLASS // flag capture state
++0x48 Winner Reactive<CLS> // ★ winner
+```
+
+### ClanBattleData (instance_size=0x68)
+```
++0x20 Phase Reactive<CLS> // ★ phase enum
++0x28 PhaseEndTs Reactive<I8> // ★ phase end time
++0x30 ConquestObjectType Reactive<CLS>
++0x38 ConquestSector Reactive<CLS>
++0x40 Defenders CLASS
++0x48 Attackers CLASS
++0x50 FlagCaptureProgress Reactive<I4> // ★ capture progress
++0x58 IsFlagCapturePause Reactive<BOOL> // ★ paused
++0x60 Winner Reactive<CLS> // ★ winner
+```
+
+### ClanBattleTeamData (instance_size=0x48)
+```
++0x20 ClanId Reactive<STR> // clan ID
++0x28 ClanName Reactive<STR> // ★ clan name
++0x30 ClanTag Reactive<STR> // ★ clan tag
++0x38 ClanEmblem Reactive<CLS> // emblem
++0x40 ClanMembersData Dict<CLS,CLS> // members
+```
+
+---
+
+## 18. Clan System (Full)
+
+### ClanData (instance_size=0x160)
+```
++0x28 Name Reactive<STR> // ★ clan name
++0x30 Tag Reactive<STR> // ★ clan tag
++0x38 RealmId Reactive<I4>
++0x40 RealmStartTs Reactive<I8>
++0x48 RealmType Reactive<CLS>
++0x58 Members Dict<CLS,CLS> // ★ members dict
++0x60 LeaderSlot Reactive<CLS> // ★ leader
++0x68 EnterType Reactive<CLS> // open/invite
++0x70 Language Reactive<CLS>
++0x78 Emblem Reactive<CLS>
++0x80 Description Reactive<STR> // ★ clan description
++0x88 IsRemoving Reactive<BOOL> // being disbanded
++0x90 Requests Dict<I4,CLS> // join requests
++0xA0 Announcement Reactive<STR> // ★ announcement
++0xD0 Coins Reactive<I4> // ★ clan coins
++0x140 ChangeEmblemCooldownEndTs Reactive<I8>
++0x148 IsChangingEmblem Reactive<BOOL>
+```
+
+### ClanMemberModel (instance_size=0x28)
+```
++0x10 _data CLASS
++0x18 _dataLeaderSlot Reactive<CLS>
++0x20 Slot CLASS // member slot/rank
+```
+
+---
+
+## 19. Settlement & Ownership
+
+### SettlementCommonPartData (instance_size=0x58)
+Settlement ownership data.
+
+```
++0x20 SpotsPresetIndex Reactive<I4>
++0x28 OwnerPublicId Reactive<I8> // ★ owner public ID
++0x30 OwnerNickname Reactive<STR> // ★ owner name
++0x38 OwnerClanTag Reactive<STR> // ★ owner clan tag
++0x40 IsSectorHasOwner Reactive<BOOL> // ★ sector has owner
++0x48 IsCentralSectorHasOwner Reactive<BOOL>
++0x50 HasOwner Reactive<BOOL> // ★ owned
+
+How to read settlement owners:
+settlement = read_ptr(wem + settlement_offset)
+common = read_ptr(settlement + 0x10)
+owner_name_reactive = read_ptr(common + 0x30)
+owner_name = read_string(read_ptr(owner_name_reactive + 0x18))
+has_owner = read_bool(read_ptr(common + 0x50) + 0x18)
+```
+
+### LocationSafeDoorModel (instance_size=0x20)
+```
++0x10 _isSafeDoorUnlockInProcess Reactive<BOOL> // ★ door being unlocked
++0x18 _isSafeDoorUnlocked Reactive<BOOL> // ★ safe door open
+```
+
+---
+
+## 20. Vehicle System (Extended)
+
+### VehicleModel Base (instance_size=0x168)
+Base class for CarModel/HelicopterModel.
+
+```
++0x10 Id I4
++0x14 BodyId VT
++0x1C HasTrunk BOOL
++0x1D GroupType VT (enum)
++0x20 Interact CLASS
++0x28 Transform CLASS→VehicleTransformModel
++0x30 Seats CLASS→VehicleSeatsModel
++0x38 Engine CLASS
++0x40 CharacterOwner CLASS // ★ owner
++0x48 PartyOwner CLASS
++0x50 OwnerRole Reactive<CLS> // cop/robber
++0x60 LinearVelocity CLASS // ★ velocity
++0x68 AngularVelocity CLASS
++0x88 IsWarped Reactive<BOOL>
++0x90 IsUnowned Reactive<BOOL>
++0xE0 HasFreeCargoSlot Reactive<BOOL>
++0xE8 HasCargo Reactive<BOOL> // ★ carrying cargo
++0xF0 CanRefillCopAmmo BOOL
++0x118 VehicleType CLASS
++0x120 IsRented Reactive<BOOL>
++0x130 RadioStation CLASS
+```
+
+### CarSirenModel (instance_size=0x20)
+Via CarModel +0x1D0.
+```
++0x10 _isEnabled Reactive<BOOL> // ★ siren on/off
++0x18 DisableTs I8 // when it turns off
+```
+
+### VehicleOwnersModel (instance_size=0x18)
+Via BattleModel +0x498. Maps public IDs to vehicle entity IDs.
+```
++0x10 _entityIdByPublicId Dict<I8,I4> // ★ publicId → vehicleEntityId
+```
+
+---
+
+## 21. Plot System (Base/Housing)
+
+### PlotModel (instance_size=0xC0)
+Via WEM +0x150 dict.
+
+```
++0x10 _data CLASS
++0x18 Id I4
++0x28 PlotDescription CLASS
++0x48 ArchitectTable CLASS
++0x50 MainBuildingSlot Reactive<CLS> // main building type
++0x58 MainBuilding CLASS // ★ main building
++0x60 CompoundWallSlot Reactive<CLS>
++0x68 CompoundWall CLASS // ★ compound wall
++0x70 OutbuildingSlots Dict<CLS,Reactive<CLS>>
++0x78 Outbuildings Dict<CLS,CLS> // ★ outbuildings
++0x80 MainBuildingLoot CLASS
++0x88 CompoundWallLoot CLASS
++0xA8 ClanBonus CLASS
++0xB0 Vip CLASS
+```
+
+### PlotContainerModel (instance_size=0x58)
+```
++0x10 Description CLASS
++0x40 IsEmpty Reactive<BOOL> // ★ container empty
++0x48 BreachStateEntityModel CLASS
+```
+
+---
+
+## 22. Grenade System (Extended)
+
+### GrenadePathModel (instance_size=0x38)
+Via BattleModel +0x430. Grenade trajectory preview.
+
+```
++0x10 SourcePoints OBJECT // trajectory points
++0x18 CollisionPoint Nullable<VT> // where it lands
++0x28 SourceCount I4 // point count
++0x2C IsActive BOOL // ★ throwing grenade
++0x30 MaxIterations I4
+```
+
+### GrenadesExplosionsModel (instance_size=0x28)
+Via BattleModel +0x3D8.
+```
++0x10 Explosions List<Tuple<VT,I8>> // pos + time
++0x18 LastFlashExplosionPosition Nullable<VT> // ★ last flash pos
+```
+
+---
+
+## 23. BattleModel Complete Map (0x658)
+
+Key subsystem offsets not in previous sections:
+
+```
++0x0038 Time CLASS→TimeModel
++0x0068 CarStatsModel CLASS
++0x0098 BattleSettings CLASS
++0x00A0 DataModels CLASS
++0x00D0 LocationHits CLASS
++0x00D8 CharactersShotsModel CLASS // all shot events
++0x00E0 CharactersMeleeAttackModel CLASS
++0x00E8 SprintInputModel CLASS
++0x00F0 AimInputModel CLASS
++0x00F8 AutoAimIntentionModel CLASS // ★ auto-aim intent
++0x0190 MarkersModel CLASS→MapMarkersModel
++0x0198 AimTargetModel CLASS // ★ what's under crosshair
++0x01A0 TargetModel CLASS // ★ interact target
++0x01B8 PreferredTargetModel CLASS
++0x0330 SelectedCargoModel CLASS
++0x0338 VehiclesModel CLASS
++0x03C0 CompassMarkersModel CLASS
++0x03D0 ClanBattleModel CLASS
++0x0430 GrenadePathModel CLASS
++0x0438 OverlayModel CLASS
++0x0450 ObserverModel CLASS // spectator
++0x0458 MinimapRenderersModel CLASS
++0x0498 VehicleOwnersModel CLASS
++0x04A0 PlayerBattleModel CLASS
++0x04A8 CoinsModel CLASS
++0x04B0 CryptoCoinsModel CLASS
++0x04B8 ImprisonmentYearsModel CLASS
++0x0518 WorldEntitiesModel CLASS→WEM
++0x05A8 KillLogsModel CLASS // ★ kill feed
++0x05B0 VisibleRobbersModel CLASS // ★ visible robbers
++0x05D0 SoundMarkersModel CLASS
++0x0608 BattleAlarmMarkersModel CLASS // ★ alarm markers
++0x0628 RouletteDialogModel CLASS
++0x0648 ZoomLevelActions CLASS
+```
+
+### AimTargetModel (instance_size=0x20)
+```
++0x10 CharacterId I4 // ★ entity under crosshair
++0x14 TargetType VT (enum) // target type
++0x18 OverlayId I4 // overlay entity
+
+How to read who's in crosshair:
+aim_target = read_ptr(battle_model + 0x198)
+target_char = read_i32(aim_target + 0x10)
+target_type = read_i32(aim_target + 0x14)
+```
+
+### KillLogsModel (instance_size=0x18)
+```
++0x10 KillLogs List<CLS> // ★ kill feed entries
+```
+
+### BattleAlarmMarkersModel (instance_size=0x30)
+```
++0x10 _alarmsByEntityId Dict<I4, Tuple<VT,I8,I8>>
++0x18 _dirtyPositions List<VT>
+```
+
+---
+
+## 24. PlayerBattleModel Complete (0x338)
+
+Key additional fields beyond earlier listing:
+
+```
++0x0048 LastSpawnVehicleTs Reactive<I8> // last vehicle spawn
++0x0060 IsVehicleTrunkEmpty Reactive<BOOL> // ★ trunk empty
++0x0068 IsCarUpgradesEmpty Reactive<BOOL>
++0x0070 SuicideTs Reactive<I8> // suicide cooldown
++0x0078 SelectedWeaponQuickSlot Reactive<CLS> // ★ selected quick slot
++0x00B0 MovePlotCooldownEndTs Reactive<I8>
++0x00C0 IsChangingSpot Reactive<BOOL>
++0x0128 BattlePassModel CLASS
++0x0150 LocationVehicleModel CLASS
++0x0160 RespawnCooldownEndTs Reactive<I8> // ★ respawn timer
++0x0190 PrisonEnterType Reactive<CLS> // how entered prison
++0x01A0 IsRealmSessionConvertedToYears Reactive<BOOL>
++0x01A8 BeforePrisonRealmImprisonmentYears Reactive<I4>
++0x01B8 IsDebtPaid Reactive<BOOL> // ★ debt paid
++0x01D8 TutorialStep Reactive<CLS>
++0x01F0 UpgradesHolderCarEntityId Reactive<I4>
++0x0200 IsPlayerKickedFromClanBattle Reactive<BOOL>
++0x0208 PersonalDisconnectTs Reactive<I8>
++0x0210 SelfSector Reactive<CLS> // ★ current sector
++0x0230 RobberAuthorityModel CLASS
++0x0248 IsCopRewardBoxEmpty Reactive<BOOL>
++0x0250 CopRewardBoxEntityId Reactive<I4> // ★ cop reward box
++0x0258 CopPreset Reactive<CLS> // cop equipment preset
++0x0278 WantedPoints Reactive<I4> // ★ wanted level
++0x0280 CopCryBuffEndTs Reactive<I8> // ★ cop cry buff timer
++0x0288 CopSirenBuffEndTs Reactive<I8> // ★ siren buff timer
++0x0290 CopSirenBuffTargetCarId Reactive<I4> // ★ siren target car
++0x0298 CopReinforcementBuffEndTs Reactive<I8> // ★ reinforcement timer
++0x02C0 CharacterLaundering CLASS // money laundering
++0x02C8 CharacterRouletteReward CLASS
++0x02D0 PersonalRepositoryEntityId Reactive<I4>
++0x02D8 PoliceBadgeRepositoryEntityId Reactive<I4>
++0x02E8 TakenCashModel CLASS
++0x02F0 AssistingCops List<VT>
++0x0330 LastRoleChangeDataModel CLASS
+```
+
+---
+
+## 25. Global Game State
+
+### GameModel (instance_size=0xB0)
+Root game model with all subsystems.
+
+```
++0x10 _battleModel CLASS→BattleModel
++0x18 _realmModel CLASS→RealmModel
++0x20 UserTimeModel CLASS
++0x30 GlobalModel CLASS→GlobalModel (0x468)
++0xA0 UserData CLASS
++0xA8 RegionUserData CLASS
+```
+
+### GlobalModel (instance_size=0x468)
+Via GameModel +0x30. Central hub for all UI/game state.
+
+```
++0x0040 GlobalNotificationModel CLASS
++0x0058 SensitivityModel CLASS // ★ mouse sens
++0x0080 PublicIdModel CLASS
++0x00B8 RealmModel CLASS
++0x00C0 SettlementModel CLASS
++0x00C8 PartyModel CLASS // ★ party
++0x00D0 ClanModel CLASS // ★ clan
++0x00E0 CoinsModel CLASS // ★ coins
++0x00F0 CryptoCoinsModel CLASS // ★ crypto
++0x0108 ImprisonmentYearsModel CLASS // ★ prison years
++0x0218 BattlePassPoints CLASS
++0x0220 BattlePass CLASS
++0x0250 SettlementOwnersModel CLASS
++0x02A0 ChatsModel CLASS // ★ chat system
++0x02B8 SocialModel CLASS
++0x02C0 BlackListModel CLASS
++0x0320 RegionsInfo CLASS
+```
+
+### GameConfig (instance_size=0x80)
+Server configuration.
+```
++0x10 ServerUrls List<STR>
++0x20 IsMaintenance BOOL // ★ maintenance mode
++0x24 MinBuildNumber I4 // minimum client version
++0x60 PerformanceMonitoring BOOL
++0x78 DevMode BOOL // ★ dev mode flag
+```
+
+### SensitivityModel (instance_size=0x20)
+```
++0x10 PlayerPreferenceValue R4 // ★ look sensitivity
++0x14 PlayerPreferenceAimValue R4 // ★ ADS sensitivity
++0x18 WeaponValue R4 // weapon-specific
++0x1C InvertMouseY BOOL
+```
+
+---
+
+## 26. Chat System
+
+### ChatsModel (instance_size=0x58)
+Via GlobalModel +0x2A0.
+
+```
++0x10 Channels List<CLS>
++0x18 Global CLASS // global chat
++0x20 Battle CLASS // battle chat
++0x28 ShooterPolice CLASS // police chat
++0x30 Party CLASS // ★ party chat
++0x38 Clan CLASS // ★ clan chat
++0x40 PrivateChannels CLASS // DMs
++0x48 ChatNotificationPreference VT
++0x50 ShowMiniChat BOOL
++0x51 EnableBadWordFilter BOOL
+```
+
+### ChatChannelModel (instance_size=0x80)
+Individual chat channel.
+```
++0x10 _capacity I4
++0x30 Sources Dict<I4,CLS> // message sources
++0x38 Messages List<CLS> // ★ message list
++0x48 ChatInputModel CLASS
++0x50 _hasNotification BOOL // ★ unread
++0x58 SinceTs I8
++0x60 LastMessageReceivedTs I8 // last msg time
++0x78 IsNotificationAllowed BOOL
++0x79 IsHiddenWhileEmpty BOOL
+```
+
+### ChatRestrictionModel (instance_size=0x18)
+```
++0x10 IsTextChatAvailable BOOL // ★ text chat enabled
++0x11 IsVoiceChatAvailable BOOL // ★ voice chat enabled
+```
+
+### SocialModel (instance_size=0x28)
+```
++0x10 _privateChatAvailable Reactive<CLS>
++0x18 AutoApplyEnterToLocationInvite BOOL
++0x19 AutoApplyBecomeRobberInvite BOOL
++0x1A AutoApplyPoliceReinforcementInvite BOOL
++0x1C FriendRequests VT // ★ pending requests
++0x20 InvitationsToTheGroup VT // group invites
++0x24 InvitationsToTheClan VT // clan invites
+```
+
+---
+
+## 27. Battle Pass System
+
+### BattlePassData (instance_size=0x48)
+```
++0x20 IsPremiumBought Reactive<BOOL> // ★ premium bought
++0x28 IsMainRewardClaimed Reactive<BOOL> // main reward taken
++0x30 ClaimedPremiumRewards List<I4> // claimed premium
++0x38 ClaimedFreeRewards List<I4> // claimed free
++0x40 ClaimedRepeatableRewardsCount Reactive<I4> // repeatable count
+```
+
+### BattlePassDescription (instance_size=0x78)
+```
++0x20 StartTs I8 // ★ season start
++0x28 EndTs I8 // ★ season end
++0x30 PremiumCryptoCoinsPrice I4 // ★ premium price
++0x38 Pages List<CLS> // reward pages
++0x48 MainReward CLASS
++0x50 RepeatableReward CLASS
++0x58 FreeRewards List<CLS>
++0x68 PremiumRewards List<CLS>
+```
+
+---
+
+## 28. Mail & Reward System
+
+### MailboxModel (instance_size=0x38)
+Via PlayerBattleModel +0x308 or GlobalModel→RegionUserModel +0xB8.
+
+```
++0x10 _indexData Reactive<I4> // ★ mail index
++0x18 _mailsData Dict<I4,CLS> // ★ mail dict
++0x20 _lastChangeTs Reactive<I8> // last update
+```
+
+### MailModel (instance_size=0x68)
+```
++0x18 Id I4 // ★ mail ID
++0x20 Bodies List<CLS> // body skins
++0x30 Bags List<CLS> // bag skins
++0x38 Masks List<CLS> // mask skins
++0x40 Keychains List<CLS> // keychain skins
++0x48 Cars List<CLS> // car rewards
++0x50 Helicopters List<CLS> // helicopter rewards
++0x58 WeaponSkins List<CLS> // weapon skin rewards
++0x60 Items CLASS // items
+```
+
+### AchievementDescription (instance_size=0x70)
+```
++0x20 AmountRequired I4 // ★ requirement
++0x24 DiscardedOnRealmLeave BOOL
++0x25 IsSharedWithPartyMembers BOOL
++0x28 LazyCarRewards Nullable<List<CLS>>
++0x30 LazyHelicopterRewards Nullable<List<CLS>>
++0x38 LazyWeaponSkinRewards Nullable<List<CLS>>
++0x40 LazyEmotionRewards Nullable<List<CLS>>
++0x48 LazyBodyRewards Nullable<List<CLS>>
++0x58 LazyBagRewards Nullable<List<CLS>>
++0x60 LazyMaskRewards Nullable<List<CLS>>
++0x68 LazyKeychainRewards Nullable<List<CLS>>
+```
+
+---
+
+## 29. Miscellaneous Models
+
+### AmmoModel (instance_size=0x18)
+```
++0x10 _data Reactive<I4> // ★ current ammo count
+```
+
+### AmmoDescription (instance_size=0x30)
+```
++0x20 BasePrice I4 // ★ ammo price
+```
+
+### EmotionModel (instance_size=0x30)
+Via BattleCharacterModel +0x2E8.
+```
++0x10 _emotion Reactive<CLS> // ★ current emotion
++0x18 _endTs Reactive<I8> // ★ when emotion ends
++0x20 PreCastDuration I8
++0x28 CastDuration I8
+```
+
+### CargoModel (instance_size=0x60)
+Full cargo entity model.
+```
++0x10 _rySector Reactive<I4>
++0x18 Id I4 // ★ cargo entity ID
++0x28 Description CLASS→CargoDescription
++0x30 Transform CLASS // ★ position
++0x38 InteractPositionModel CLASS
++0x58 CumulativePoints Reactive<I4> // ★ accumulated points
+```
+
+### ProlongedInteractionModel (instance_size=0x28)
+```
++0x10 _entityId Reactive<I4> // ★ interacting with
++0x18 _endTs Reactive<I8> // ★ interaction end
++0x20 _mutuallyExclusiveProcess Reactive<CLS>
+```
+
+### InteractModel (instance_size=0x18)
+```
++0x10 _entityId Reactive<I4> // entity being interacted
+```
+
+### ItemActionProcessModel (instance_size=0x28)
+```
++0x10 _itemActionType Reactive<CLS> // action type
++0x18 _castProcess Reactive<BOOL> // ★ in cast
++0x20 _processEndTs Reactive<I8> // ★ cast end time
+```
+
+### BreakableColliderModel (instance_size=0x28)
+```
++0x10 _isBroken Reactive<BOOL> // ★ wall/window broken
++0x18 Description CLASS
++0x20 BodyId VT
+```
+
+### SecurityPanelModel (instance_size=0x20)
+```
++0x10 _isHacked Reactive<BOOL> // ★ panel hacked
++0x18 Description CLASS
+```
+
+### SecurityPanelDescription (instance_size=0x30)
+```
++0x20 RepairTime I8 // time to repair
++0x28 HackTime I8 // ★ time to hack
+```
+
+### DirtyCashModel (instance_size=0x20)
+```
++0x10 _amount Nullable<I4> // dirty cash amount
++0x18 ChangedAmount I4 // ★ change amount
++0x1C LaunderingAmount I4 // ★ laundering amount
+```
+
+### CoinsAccessModel (instance_size=0x18)
+```
++0x10 _bankAccount Reactive<BOOL> // ★ has bank account
+```
+
+### WeaponSkinDescription (instance_size=0x40)
+```
++0x28 IsDefault BOOL
++0x29 IsAvailableOnStart BOOL
++0x2C CryptoCoinsPrice I4 // ★ skin price
++0x30 CompensationCryptoCoins I4
++0x34 ImprisonmentYearsRequired I4 // ★ years needed
++0x38 IsHidden BOOL
+```
+
+### ArrestingCopModel (instance_size=0x28)
+```
++0x10 _name Reactive<STR> // ★ arresting cop name
++0x18 _clanTag Reactive<STR> // ★ cop clan tag
++0x20 _publicId Reactive<I8> // cop public ID
+```
+
+---
+
+## Updated Priority Matrix
+
+### NEW TIER S+ — Highest Impact
+| # | Feature | Key Offsets | Complexity |
+|---|---------|-------------|------------|
+| 31 | Network Status HUD | NetConnStatus+0x10/14/18 | Low |
+| 32 | Aim Target Info | AimTargetModel+0x10/14 | Low |
+| 33 | Kill Feed | KillLogsModel+0x10 | Medium |
+| 34 | Death Screen Info | DeathScreen+0x58/60/20 | Low |
+
+### NEW TIER A — High Impact
+| # | Feature | Key Offsets |
+|---|---------|-------------|
+| 35 | Clan Battle Status | ClanBattleData+0x20-0x60 |
+| 36 | Settlement Owner Info | SettlementCommon+0x28/30/38 |
+| 37 | Safe Door Status | LocSafeDoor+0x10/18 |
+| 38 | Car Siren Detection | CarSiren+0x10 |
+| 39 | Grenade Path Preview | GrenadePathModel+0x18/2C |
+| 40 | Full Clan Info | ClanData+0x28/30/80/D0 |
+
+### NEW TIER B — Medium Impact
+| # | Feature | Key Offsets |
+|---|---------|-------------|
+| 41 | Chat Monitor | ChatsModel channels |
+| 42 | Battle Pass Tracker | BPData+0x20/40, BPDesc+0x20/28 |
+| 43 | Mail/Reward Tracker | MailboxModel+0x10/18 |
+| 44 | Breakable Wall State | BreakableCollider+0x10 |
+| 45 | Security Panel Hack | SecurityPanel+0x10 |
+| 46 | Dirty Cash Tracker | DirtyCash+0x18/1C |
+| 47 | Cop Buff Timers | PBM+0x280/288/298 |
+
+**Total: 47 features mapped with complete offsets and read chains.**
+
+---
+
+## 30. Vehicle Descriptions (Full)
+
+### CarDescription (instance_size=0xE8)
+```
++0x20 SeatsFunc Lazy<CLS>
++0x48 TransmissionFunc Lazy<CLS>
++0x58 CarSlotFunc Lazy<CLS>
++0x80 HandlingDescriptionFunc Lazy<CLS>
++0x90 BurnoutFunc Lazy<CLS>
++0xA8 EngineFunc Lazy<CLS>
++0xB0 PoliceCarTrunkFunc Lazy<CLS>
++0xB8 AvailableOnStart BOOL // ★ unlocked by default
++0xBC CryptoCoinsPrice I4 // ★ car price
++0xC0 CompensationCryptoCoins I4
++0xC4 ImprisonmentYearsRequired I4 // ★ years needed
++0xC8 GroupType VT (enum)
++0xC9 IsHidden BOOL
+```
+
+### HelicopterDescription (instance_size=0xB0)
+```
++0x58 GroupType VT (enum)
++0x68 AvailableOnStart BOOL // ★ unlocked by default
++0x6C CryptoCoinsPrice I4 // ★ helicopter price
++0x70 CompensationCryptoCoins I4
++0x74 ImprisonmentYearsRequired I4 // ★ years needed
++0x78 IsHidden BOOL
+```
+
+### VehicleWaterModel (instance_size=0x20)
+```
++0x10 _isDrowned Reactive<BOOL> // ★ vehicle drowning
++0x18 _state Reactive<CLS> // water state
+```
+
+### VehicleDirtLevelModel (instance_size=0x28)
+```
++0x10 _data Reactive<I4> // dirt level
++0x20 _value R4 // ★ dirt float
+```
+
+---
+
+## 31. World Object Descriptions
+
+### ContainerDescription (instance_size=0x40)
+```
++0x30 UnlockTime I8 // ★ time to unlock
++0x38 PointsByCumulativeItem Dict<CLS,I4> // cumulative points
+```
+
+### DoorDescription (instance_size=0x100)
+```
++0x20 UnlockTime I8 // ★ time to unlock
++0x28 StateChangeCooldownTime I8 // cooldown between opens
++0x30 SwingParts List<CLS> // swing door parts
++0x38 SlideParts List<CLS> // slide door parts
++0x50 UnlockCumulativePoints I4 // ★ points to unlock
++0xEC InteractPoint VT (Vec3) // where to interact
++0xF8 InteractDescription CLASS
+```
+
+### HideObjectDescription (instance_size=0x48)
+```
++0x20 HideTime I8 // ★ time to hide
++0x28 CheckTime I8 // time to check
++0x30 HideOutPosition VT (Vec3) // ★ exit position
++0x3C HideInPosition VT (Vec3) // ★ enter position
+```
+
+### LocationEventDescription (instance_size=0x38)
+```
++0x20 EventTime I8 // ★ event duration
++0x28 PrepareTime I8 // prep time
++0x30 CargoInteractionTime I8 // ★ cargo interact time
+Enum values: CargoDelivery (+0x08), TakeCargo (+0x10), UnlockContainer (+0x18)
+```
+
+### CarSlotDescription (instance_size=0x40)
+```
++0x20 DefaultCarFunc Lazy<CLS> // default car
++0x28 InventoryItemFunc Lazy<CLS> // as inventory item
++0x30 TrunkFunc Lazy<CLS> // trunk config
++0x38 HasUpgradeSlots BOOL // ★ can upgrade
+```
+
+---
+
+## 32. Compass & Ping System
+
+### CompassMarkerModel (instance_size=0x28)
+```
++0x10 NormalizedPosition R4 // ★ 0-1 on compass
++0x14 WorldPosition VT (Vec3) // ★ 3D position
++0x20 SqrDistance R4 // ★ distance squared
+```
+
+### PingMarkerModel (instance_size=0x28)
+```
++0x10 Marker VT (enum) // ping type
++0x14 Position VT (Vec3) // ★ 3D position
++0x20 ForceRemove BOOL
++0x21 Loop BOOL
+```
+
+---
+
+## 33. GameModel & Global State (Complete)
+
+### GameModel (instance_size=0xB0)
+Root model. Access: Game+0xD8.
+```
++0x10 _battleModel CLASS→BattleModel // ★ main entry
++0x18 _realmModel CLASS→RealmModel
++0x20 UserTimeModel CLASS
++0x28 RegionUserTimeModel CLASS
++0x30 GlobalModel CLASS→GlobalModel // ★ global UI/social
++0x60 ConnectionState CLASS // connection status
++0x88 NetworkStatusModel CLASS
++0xA0 UserData CLASS
+```
+
+### BattlePassModel (instance_size=0x18)
+Access: PlayerBattleModel+0x128.
+```
++0x10 _data CLASS→BattlePassData
+```
+
+### BattlePassData (instance_size=0x48)
+```
++0x20 IsPremiumBought Reactive<BOOL> // ★ premium pass
++0x28 IsMainRewardClaimed Reactive<BOOL>
++0x30 ClaimedPremiumRewards List<I4> // claimed premium tiers
++0x38 ClaimedFreeRewards List<I4> // claimed free tiers
++0x40 ClaimedRepeatableCount Reactive<I4> // ★ repeatable rewards
+
+How to read:
+bp_model = read_ptr(pbm + 0x128)
+bp_data = read_ptr(bp_model + 0x10)
+is_premium_reactive = read_ptr(bp_data + 0x20)
+is_premium = read_bool(is_premium_reactive + 0x18)
+```
+
+### MailboxModel (instance_size=0x38)
+Access: PlayerBattleModel+0x308.
+```
++0x10 _indexData Reactive<I4> // current mail index
++0x18 _mailsData Dict<I4,CLS> // ★ mails by ID
++0x20 _lastChangeTs Reactive<I8>
+```
+
+### MailData (instance_size=0xB0)
+Individual mail item.
+```
++0x20 Description Reactive<CLS>
++0x28 ReceivedTs Reactive<I8> // ★ when received
++0x30 IsRead Reactive<BOOL> // ★ read status
++0x38 IsCoinsClaimed Reactive<BOOL>
++0x48 CryptoCoinsAmount Reactive<I4> // ★ crypto reward
++0x50 CoinsAmount Reactive<I4> // ★ coins reward
++0x58 CashAmount Reactive<I4> // ★ cash reward
+```
+
+### AchievementsModel (instance_size=0x18)
+Access: PlayerBattleModel+0x318.
+```
++0x10 _achievementsData CLASS→AchievementsData
+```
+
+### AchievementsData (instance_size=0x30)
+```
++0x20 AchievementsCompleted List<CLS> // ★ completed
++0x28 AchievementsInProgress Dict<CLS,Reactive<I4>> // ★ progress
+```
+
+### PublicIdModel (instance_size=0x30)
+Access: GlobalModel+0x80.
+```
++0x20 _publicId Reactive<I8> // ★ your public ID
++0x28 _name Reactive<STR> // ★ your nickname
+```
+
+### ClanModel (instance_size=0x100)
+Access: GlobalModel+0xD0.
+```
++0x30 _clanData CLASS→ClanData
++0x50 _coinData Reactive<I4> // ★ clan coins
++0x88 Members Dict<CLS,CLS> // ★ clan members
++0xB8 PlayerAsClanMember CLASS // ★ you in clan
++0xC0 ClanLeader CLASS
++0xC8 ActualClanMemberModels Dict<I8,CLS> // ★ members by ID
++0xD0 OwnedClanConquestObjects List<CLS>
++0xD8 OwnedClanConquestSectors List<CLS>
+```
+
+### ClanData (instance_size=0x160)
+```
++0x28 Name Reactive<STR> // ★ clan name
++0x30 Tag Reactive<STR> // ★ clan tag
++0x38 RealmId Reactive<I4>
++0x58 Members Dict<CLS,CLS>
++0x60 LeaderSlot Reactive<CLS>
++0x68 EnterType Reactive<CLS> // open/closed/invite
++0x78 Emblem Reactive<CLS> // ★ clan emblem
++0x80 Description Reactive<STR> // ★ clan description
++0x88 IsRemoving Reactive<BOOL>
++0xA0 Announcement Reactive<STR> // ★ clan announcement
++0xD0 Coins Reactive<I4> // ★ clan treasury
++0x158 Chat CLASS // ★ clan chat
+```
+
+### ClanMemberData (instance_size=0x80)
+```
++0x28 PublicId Reactive<I8> // ★ member public ID
++0x30 Name Reactive<STR> // ★ member name
++0x38 Rank Reactive<CLS> // ★ member rank
++0x40 LastOnlineTs Reactive<I8> // ★ last online
++0x48 IsOnline Reactive<BOOL> // ★ online status
++0x50 BattleMode Reactive<CLS> // game mode
++0x58 Location Reactive<CLS> // location
++0x60 Sector Reactive<CLS> // sector
++0x68 Settlement Reactive<CLS> // settlement
++0x70 TransactionCoinsNumber Reactive<I4> // coins contributed
++0x78 OwnedSettlements List<CLS> // ★ owned settlements
+```
+
+### ClanBattleModel (instance_size=0x50)
+```
++0x18 ConquestObjectTypeModel Reactive<CLS>
++0x20 ConquestSectorModel Reactive<CLS>
++0x28 Attacker CLASS // ★ attacking team
++0x30 Defender CLASS // ★ defending team
++0x38 Phase CLASS // ★ battle phase
++0x40 FlagCapture CLASS // ★ flag capture
++0x48 Winner Reactive<CLS> // ★ winner
+```
+
+### ClanBattleData (instance_size=0x68)
+```
++0x20 Phase Reactive<CLS> // ★ battle phase
++0x28 PhaseEndTs Reactive<I8> // ★ phase timer
++0x30 ConquestObjectType Reactive<CLS>
++0x38 ConquestSector Reactive<CLS>
++0x50 FlagCaptureProgress Reactive<I4> // ★ capture progress
++0x58 IsFlagCapturePause Reactive<BOOL>
++0x60 Winner Reactive<CLS> // ★ winner
+```
+
+### WeaponDescription (instance_size=0xC8)
+Static weapon parameters. Access via item description chain.
+```
++0x20 ShotCooldown I8 // ★ fire rate (ticks)
++0x28 Damage CLASS→WeaponDamageDesc // damage table
++0x30 Range R4 // ★ max range
++0x38 HeadDamageModifier R4 // ★ headshot multiplier
++0x3C Magazine I4 // ★ mag size
++0x40 ReloadPrecastTime I8
++0x48 ReloadCastTime I8 // ★ reload time
++0x60 AimingInTime I8 // ★ ADS time in
++0x68 AimingOutTime I8 // ★ ADS time out
++0x88 TakeInTime I8 // ★ equip time
++0xC0 IsAutomatic BOOL // ★ auto/semi
+```
+
+### ArmorDescription (instance_size=0x28)
+```
++0x20 SegmentsCount I4 // ★ armor segments
++0x24 BlockingRate R4 // ★ damage reduction
+```
+
+### GrenadeDescription (instance_size=0x58)
+```
++0x20 TriggerTimer I8 // ★ fuse time
++0x28 PeriodsCount I4 // smoke/gas periods
++0x2C PeriodDuration I4
++0x30 InstantDamage CLASS // ★ explosion damage
++0x38 SpecialEffectsRadius R4 // ★ effect radius
++0x3C InstantBlindEffect BOOL // is flashbang
++0x3D IsPeriodSmoke BOOL // is smoke
++0x40 PeriodDamage I4 // gas damage/tick
++0x50 IsMustSleepOnTrigger BOOL
+```
+
+### ContainerModel (instance_size=0x58)
+Access: WEM+0x20 → _containers dict.
+```
++0x10 Id I4 // ★ entity ID
++0x18 Description CLASS
++0x28 PositionModel CLASS // ★ container position
++0x30 UnlockState Reactive<CLS> // ★ locked/unlocked
++0x38 IsEmpty Reactive<BOOL> // ★ already looted
++0x40 DrillEndTs Reactive<I8> // ★ drill timer
+```
+
+### LootModel (instance_size=0x60)
+Access: WEM+0x38 → _loots dict. Dropped loot bags.
+```
++0x10 Id I4 // ★ entity ID
++0x18 SpawnTickIndex Reactive<I4>
++0x20 Transform CLASS→TransformModel // ★ position
++0x30 BagDescription Reactive<CLS>
++0x38 Role Reactive<CLS> // cop/robber bag
+```
+
+### LootData (instance_size=0x50)
+```
++0x28 X Reactive<R4> // ★ X position
++0x30 Y Reactive<R4> // ★ Y position
++0x38 Z Reactive<R4> // ★ Z position
++0x40 BagDescription Reactive<CLS>
+```
+
+### PlotModel (instance_size=0xC0)
+Player base/plot. Access: WEM+0x150 → _plots dict.
+```
++0x18 Id I4 // ★ plot entity ID
++0x28 PlotDescription CLASS
++0x50 MainBuildingSlot Reactive<CLS>
++0x58 MainBuilding CLASS→BuildingModel
++0x68 CompoundWall CLASS
++0x70 OutbuildingSlots Dict<CLS,Reactive<CLS>>
++0x78 Outbuildings Dict<CLS,CLS>
++0x80 MainBuildingLoot CLASS
++0xA8 ClanBonus CLASS
+```
+
+### PlotData (instance_size=0xA8)
+```
++0x28 OwnerPublicId Reactive<I8> // ★ plot owner
++0x38 VipEndTs Reactive<I8> // VIP status
++0x40 MainBuildingSlot Reactive<CLS>
++0x58 MainBuilding CLASS
++0x88 ChangeBuildingCooldownTs Reactive<I8>
+```
+
+### SettlementModel (instance_size=0x28)
+Access: BattleModel+0x378.
+```
++0x10 _commonPartData CLASS
++0x18 Slots Dict<CLS,CLS> // ★ settlement slots
++0x20 SpotsPresetIndex Reactive<I4>
+```
+
+---
+
+## 34. Shot & Damage System
+
+### ShotEventData (instance_size=0x38)
+Data for each shot event in the game.
+```
++0x10 Type VT (enum) // shot type
++0x14 ShotOwnerEntityId I4 // ★ who shot
++0x18 ColliderBodyId VT // what was hit
++0x20 SourcePosition VT (Vec3) // ★ shot origin
++0x2C HitPosition VT (Vec3) // ★ impact point
+```
+
+### ShotResult (instance_size=0x54)
+Result of a single shot raycast.
+```
++0x10 HasContact BOOL // ★ hit something
++0x14 ContactBodyId VT // body hit
++0x1C ContactRigidBodyPosition VT (Vec3) // body pos
++0x28 ContactPosition VT (Vec3) // ★ contact point
++0x34 ContactNormal VT (Vec3) // surface normal
++0x40 ShotDirection VT (Vec3) // ★ shot direction
++0x4C HitType I4 // ★ hit type (head/body/etc)
++0x50 SurfaceType U1 // surface material
++0x51 DistanceCheck BOOL // in range?
+```
+
+### ShotResultModel (instance_size=0x38)
+Aggregated shot results.
+```
++0x10 ShotResult SZARRAY // array of ShotResult
++0x18 HasResult BOOL // ★ has valid result
++0x20 TargetTickIndex I8 // server tick
++0x28 Count I4 // ★ pellet count
++0x30 Weapon CLASS // weapon used
+```
+
+### HitData (instance_size=0x40)
+Hit details for damage tracking.
+```
++0x20 Damage Reactive<I4> // ★ damage dealt
++0x28 IsHead Reactive<BOOL> // ★ headshot
++0x30 IsArmor Reactive<BOOL> // ★ hit armor
++0x38 IsGrenade Reactive<BOOL> // grenade damage
+```
+
+### DamageModel (instance_size=0x18)
+```
++0x10 _data CLASS→DamageData
+```
+
+### DamageData (instance_size=0x30)
+```
++0x20 DamageTickIndex Reactive<I8> // when damaged
++0x28 Hits Dict<I4,CLS> // hit entries
+```
+
+---
+
+## 35. Weapon System (Extended)
+
+### WeaponModel (instance_size=0x18)
+```
++0x10 _itemInHands CLASS→ItemInHandsModel
+```
+
+### ItemInHandsModel (instance_size=0x18)
+```
++0x10 Current CLASS // ★ current item
++0x10 _slot Reactive<CLS> // equip slot
++0x18 _isEmptyHands Reactive<BOOL> // ★ empty hands
+```
+
+### SelectedItemModel (instance_size=0x30)
+```
++0x10 SelectedItem CLASS // ★ selected item ref
++0x18 Progress R4 // ★ take-out progress
++0x20 TakeTime I8 // equip time
++0x28 TakingState VT (enum) // taking/ready/putting
+```
+
+### SelectedWeaponModel (instance_size=0x68)
+Rendering/visual state of equipped weapon.
+```
++0x10 WeaponViewDescription CLASS
++0x38 IsDisposed BOOL
++0x50 PlayIdle BOOL
++0x58 BattleCharacterBurstingModel CLASS // burst fire state
++0x28 IsFiring BOOL // ★ firing right now
+```
+
+### BattleCharacterBurstingModel (instance_size=0x30)
+```
++0x10 ShotPeriod R4 // ★ time between shots
++0x18 ShotClips List<CLS> // shot animations
++0x28 IsFiring BOOL // ★ burst firing
+```
+
+### UsableItemDescription (instance_size=0x88)
+Consumable items (medkits, bandages, etc).
+```
++0x28 TakeInTime I8 // equip time
++0x30 CastTime I8 // ★ use time
++0x38 PostCastTime I8 // post-use time
++0x40 C[removed]eInMove BOOL // ★ usable while moving
++0x41 C[removed]eAutoRepeat BOOL
++0x42 AllowToChangeCrouchState BOOL
++0x68 HealItemFunc CLASS→HealItemDescription
++0x70 TimeEffectFunc CLASS→TimeEffectDescription
++0x78 RestoreArmorFunc CLASS→RestoreArmorDescription
++0x80 IsNotFullHealthRequired BOOL // ★ only when hurt
+```
+
+### HealItemDescription (instance_size=0x28)
+```
++0x20 Health I4 // ★ HP restored
+```
+
+### TimeEffectDescription (instance_size=0x48)
+Heal-over-time effects.
+```
++0x28 Period I8 // tick period
++0x30 TicksCount I4 // ★ number of ticks
++0x38 TotalDuration I8 // total time
++0x40 Health I4 // ★ HP per tick
++0x44 IsHealth BOOL
+```
+
+### RestoreArmorDescription (instance_size=0x28)
+```
++0x20 SegmentsCount I4 // ★ armor segments restored
+```
+
+### ThrowableItemDescription (instance_size=0x48)
+```
++0x28 TakeInTime I8 // equip time
++0x30 CastTime I8 // ★ throw time
++0x38 PostCastTime I8
++0x40 GrenadeFunc CLASS→GrenadeDescription
+```
+
+---
+
+## 36. Character Sub-Models (Extended)
+
+### AimingModel (instance_size=0x18)
+```
++0x10 _aiming Reactive<BOOL> // ★ is aiming
+```
+
+### SprintModel (instance_size=0x38)
+```
++0x10 _endTs Reactive<I8> // sprint end time
++0x18 _isActive Reactive<BOOL> // ★ sprint active
++0x20 _cooldownEndTs Reactive<I8> // cooldown end
++0x28 _transitionTime I8 // transition duration
++0x30 _cooldownTime I8 // cooldown duration
+```
+
+### CharacterArmedModel (instance_size=0x18)
+```
++0x10 Armed R4 // ★ armed blend (0-1)
+```
+
+### CharacterCrouchModel (instance_size=0x18)
+```
++0x10 Crouch R4 // ★ crouch blend (0-1)
+```
+
+### CharacterRotationModel (instance_size=0x30)
+```
++0x10 LookRotation VT // look quaternion
++0x20 LookYaw R4 // ★ look yaw
++0x24 Yaw R4 // ★ body yaw
++0x28 Pitch R4 // ★ pitch
++0x2C Roll R4 // ★ roll
+```
+
+### BattleStanceModel (instance_size=0x28)
+```
++0x10 _battleCharacterSkeletonDeformationDescription CLASS
++0x18 _battleStance Reactive<CLS> // ★ Disabled/Weapon/Boxing
++0x20 EndTs I8 // stance change end
+```
+
+### BattleStanceDescription
+```
++0x08 Disabled CLASS
++0x10 Weapon CLASS
++0x18 Boxing CLASS
+```
+
+### TimeEffectsModel (instance_size=0x20)
+Active heal/buff effects.
+```
++0x10 _models Dict<CLS,CLS> // effect → model
++0x18 _activeEffects List<CLS> // ★ active effects
+```
+
+### TimeEffectModel (instance_size=0x28)
+Single active effect.
+```
++0x10 _effect Reactive<CLS> // effect type
++0x18 _startTs Reactive<I8> // ★ start time
++0x20 _tickEndTs I8 // next tick end
+```
+
+### CharacterSpeedModel (instance_size=0x50)
+Computed character speed from all modifiers.
+```
++0x10 _battleCharacterConfig CLASS
++0x18 _weaponModel CLASS
++0x20 _usableItemModel CLASS
++0x28 _throwableItemModel CLASS
++0x30 _itemActionProcessModel CLASS
++0x38 _characterControllerState Reactive<CLS>
++0x40 _cargoModel CLASS
++0x48 _stateModel CLASS
+```
+
+### MovementModel (instance_size=0x20)
+```
++0x10 _transform CLASS→TransformModel
++0x18 _velocity CLASS→VelocityModel
+```
+
+### TransformModel (instance_size=0x40)
+Reactive XYZ + rotation.
+```
++0x10 _x Reactive<R4> // ★ X position
++0x18 _y Reactive<R4> // ★ Y position
++0x20 _z Reactive<R4> // ★ Z position
++0x28 _rx Reactive<R4> // ★ rotation X
++0x30 _ry Reactive<R4> // ★ rotation Y
++0x38 _rz Reactive<R4> // ★ rotation Z
+```
+
+### VelocityModel (instance_size=0x18)
+```
++0x10 _data Reactive<VT> // ★ velocity Vec3
+```
+
+### HealthModel (instance_size=0x28)
+```
++0x10 _health Reactive<I4> // ★ current HP
++0x18 _isDead Reactive<BOOL> // ★ is dead
++0x20 _maxAmount I4 // max HP
++0x24 _criticalHealth I4 // critical threshold
+```
+
+### SkeletonModel (instance_size=0x20)
+```
++0x10 _skeletonDescription CLASS
++0x18 _bonesData SZARRAY // ★ bone array
+```
+
+---
+
+## 37. Vehicle System (Deep)
+
+### CarModel Extended Fields (instance_size=0x248)
+Additional fields beyond section 5:
+```
++0x14 BodyId VT // physics body
++0x40 ClanBattleVehicleTeamOwnerModel CLASS // clan war owner
++0x60 SteeringInput CLASS // steering
++0x68 HandBrakeInput CLASS
++0x70 BurnoutInput CLASS
++0x80 SuspensionSettings CLASS
++0x88 TireFrictionSettings CLASS
++0x90 SteeringSettings CLASS
++0x98 TransmissionSettings CLASS
++0xA0 PhysicsDragSettings CLASS
++0xA8 BurnoutSettings CLASS
++0xB0 EngineSettings CLASS
++0xB8 UpgradesSettings CLASS
++0xD0 AngularVelocity CLASS
++0xD8 Wheels CLASS // ★ 4 wheels
++0xE8 Steering CLASS
++0x100 EngineRules CLASS
++0x108 Sleep CLASS
++0x118 Parking CLASS
++0x120 ParkingEvent CLASS
++0x138 HitBoxAccess CLASS
++0x148 Events CLASS
++0x190 MoveInput Reactive<CLS>
++0x198 TeleportRequest Nullable<Tuple<VT,VT,VT,VT>>
+```
+
+### CarData (instance_size=0x158)
+Full car state data.
+```
++0x20 Description CLASS
++0x28 ParkingOverTs Reactive<I8> // parking timer
++0x30 Position Reactive<VT> // ★ Vec3 position
++0x38 Orientation Reactive<VT> // quaternion
++0x40 LinearVelocity Reactive<VT> // ★ velocity Vec3
++0x48 AngularVelocity Reactive<VT>
++0x50 FlWheel CLASS→CarWheelData // front-left
++0x58 FrWheel CLASS→CarWheelData // front-right
++0x60 BlWheel CLASS→CarWheelData // back-left
++0x68 BrWheel CLASS→CarWheelData // back-right
++0x70 Seats Dict<CLS,CLS> // seat data
++0x78 Steering CLASS→CarSteeringData
++0x80 HandBrake Reactive<BOOL> // ★ handbrake
++0x88 Burnout Reactive<BOOL> // ★ burnout
++0x90 MoveInput Reactive<CLS>
++0x98 Transmission CLASS→CarTransmissionData
++0xA0 IsTrunkOpened Reactive<BOOL> // ★ trunk open
++0xA8 IsHoodOpened Reactive<BOOL>
++0xB0 IsWarped Reactive<BOOL>
++0xB8 IsSirenEnabled Reactive<BOOL> // ★ siren on
++0xC0 IsStuckInSurface Reactive<BOOL>
++0xC8 HasFreeCargoSlot Reactive<BOOL>
++0xD0 IsHornEnabled Reactive<BOOL> // ★ horn on
++0xD8 HasCargo Reactive<BOOL> // ★ has cargo
++0xE0 IsAvailableToFlip Reactive<BOOL> // ★ can flip
++0xE8 EngineStateChangeOverTs Reactive<I8>
++0xF0 EngineActive Reactive<BOOL> // ★ engine on
++0xF8 IsDrowned Reactive<BOOL> // ★ drowned
++0x100 WaterState Reactive<CLS>
++0x108 IsUnowned Reactive<BOOL>
++0x110 OwnerPublicId Reactive<I8> // ★ owner ID
++0x118 OwnerRole Reactive<CLS>
++0x120 RadioStation Reactive<CLS>
++0x128 DirtLevel Reactive<I4> // ★ dirt level
++0x130 ClanBattleTeamOwner Reactive<CLS>
++0x138 SleepCounter Reactive<I4>
++0x140 TrunkBreachData CLASS
++0x148 UpgradesSlots CLASS // ★ upgrade slots
++0x150 IsRented Reactive<BOOL> // ★ rented
+```
+
+### HelicopterData (instance_size=0x118)
+```
++0x20 Description CLASS
++0x28 Position Reactive<VT> // ★ Vec3 position
++0x30 Orientation Reactive<VT>
++0x38 LinearVelocity Reactive<VT> // ★ velocity
++0x40 AngularVelocity Reactive<VT>
++0x48-0x60 FlWheel/FrWheel/BlWheel/BrWheel (like CarData)
++0x68 Seats Dict<CLS,CLS>
++0x70 ThrustInput Reactive<I4> // ★ throttle input
++0x78 TiltAroundXInput Reactive<I4> // ★ pitch input
++0x80 TiltAroundZInput Reactive<I4> // ★ roll input
++0x88 RotationInput Reactive<I4> // ★ yaw input
++0x90 IsWarped Reactive<BOOL>
++0x98 IsUnowned Reactive<BOOL>
++0xA0 OwnerPublicId Reactive<I8> // ★ owner ID
++0xA8 OwnerRole Reactive<CLS>
++0xB0 EngineStateChangeOverTs Reactive<I8>
++0xB8 EngineActive Reactive<BOOL> // ★ engine on
++0xC0 HasFreeCargoSlot Reactive<BOOL>
++0xC8 HasCargo Reactive<BOOL> // ★ has cargo
++0xD0 IsTrunkOpened Reactive<BOOL> // ★ trunk open
++0xD8 IsDrowned Reactive<BOOL> // ★ drowned
++0xE0 WaterState Reactive<CLS>
++0xE8 RadioStation Reactive<CLS>
++0xF0 DirtLevel Reactive<I4>
++0xF8 ClanBattleTeamOwner Reactive<CLS>
++0x100 SleepCounter Reactive<I4>
++0x108 TrunkBreachData CLASS
++0x110 IsRented Reactive<BOOL>
+```
+
+### CarWheelData (instance_size=0x58)
+Per-wheel physics data.
+```
++0x20 SpringLength Reactive<I4> // suspension compression
++0x28 IsTouchGround Reactive<BOOL> // ★ wheel on ground
++0x30 GroundSurfaceType Reactive<U1> // ★ surface type
++0x38 SlipRatio Reactive<I4> // ★ tire slip ratio
++0x40 IsSlipRatioSignPositive Reactive<BOOL>
++0x48 SlipAngle Reactive<I4> // ★ tire slip angle
++0x50 IsSlipAngleSignPositive Reactive<BOOL>
+```
+
+### CarSteeringData (instance_size=0x38)
+```
++0x20 Angle Reactive<R4> // ★ steering angle
++0x28 ForceSteeringToLeft Reactive<BOOL>
++0x30 ForceSteeringEndTs Reactive<I8>
+```
+
+### CarTransmissionData (instance_size=0x38)
+```
++0x20 Gear Reactive<I4> // ★ current gear
++0x28 GearShiftInProcess Reactive<BOOL> // ★ shifting
++0x30 GearShiftOverTs Reactive<I8> // shift end time
+```
+
+### VehicleTrunkModel (instance_size=0x60)
+Full vehicle trunk system.
+```
++0x10 Id I4
++0x18 InventoryAdditionalLines Reactive<I4> // extra lines
++0x20 Inventory CLASS // ★ trunk inventory
++0x28 InventoryRevealIdModel CLASS
++0x30 CargoInventoryAdditionalSlots Reactive<I4>
++0x38 CargoInventoryModel CLASS // ★ cargo in trunk
++0x40 OwnerNickname Reactive<STR> // ★ trunk owner name
++0x48 OwnerClanTag Reactive<STR> // ★ trunk owner clan
++0x50 InventoryData CLASS
++0x58 CargoInventoryData CLASS
+```
+
+### CarUpgradesSlotModel (instance_size=0x48)
+```
++0x10 IsPlotCar BOOL // garage car?
++0x18 CarModel CLASS
++0x28 InventoryModel CLASS // upgrade inventory
++0x30 CargoInventoryModel CLASS
++0x38 UpgradeSlotsModel CLASS // ★ upgrade slots
++0x40 VehicleEntityId I4 // ★ car entity ID
+```
+
+### Car Upgrade Descriptions
+All in `Models.References.Car.Upgrades`, instance_size=0x30 each:
+```
+NitroCarUpgradeDescription
+TurbochargerCarUpgradeDescription
+EcuCarUpgradeDescription
+EngineCoolingCarUpgradeDescription
+SuspensionCarUpgradeDescription
+SteeringRackCarUpgradeDescription
+AlarmCarUpgradeDescription
+PoliceRadioCarUpgradeDescription
+HornCarUpgradeDescription
+TrunkInventoryCarUpgradeDescription (0x38): +0x30 AdditionalLines I4
+TrunkCargoInventoryCarUpgradeDescription (0x38): +0x30 AdditionalSlots I4
+```
+
+---
+
+## 38. World Entities Model (Complete — 0x8D8)
+
+Full entity dict mapping from WorldEntitiesModel:
+```
++0x0010 _notSpawnedBattleCharacters Dict<I4,CLS>
++0x0018 _battleCharacters Dict<I4,CLS> // ★ all characters
++0x0020 _containers Dict<I4,CLS> // ★ containers
++0x0028 _accessEntities Dict<I4,CLS>
++0x0030 _securityAlarms Dict<I4,CLS> // ★ alarms
++0x0038 _loots Dict<I4,CLS> // ★ loot objects
++0x0040 _vehicleLoots Dict<I4,CLS>
++0x0048 _doors Dict<I4,CLS> // ★ doors
++0x0050 _kinematicObjectsControllers Dict<I4,CLS>
++0x0058 _vehicles Dict<I4,CLS> // ★ all vehicles
++0x0060 _cars Dict<I4,CLS> // ★ cars
++0x0068 _helicopters Dict<I4,CLS> // ★ helicopters
++0x0070 _breakableColliderSets Dict<I4,CLS>
++0x0078 _openCloseRequests Dict<I4,CLS>
++0x0080 _unlockEntities Dict<I4,CLS>
++0x0088 _breachEntities Dict<I4,CLS>
++0x0090 _metalDetectors Dict<I4,CLS> // ★ metal detectors
++0x0098 _staticLootObjects Dict<I4,CLS>
++0x00A0 _randomLootObjects Dict<I4,CLS>
++0x00A8 _interactEntities Dict<I4,CLS>
++0x00B0 _lootNodes Dict<I4,CLS>
++0x00B8 _securityPanels Dict<I4,CLS> // ★ security panels
++0x00C0 _vehicleTrunks Dict<I4,CLS> // ★ trunks
++0x00C8 _cargos Dict<I4,CLS> // ★ cargos
++0x00D0 _collectionCargos Dict<I4,CLS>
++0x00D8 _collections Dict<I4,CLS>
++0x00E0 _cargoOpenWorkbenches Dict<I4,CLS>
++0x00E8 _cargoOpenWorkbenchSlots Dict<I4,CLS>
++0x00F0 _cargoExchangeWorkbenches Dict<I4,CLS>
++0x00F8 _cargoExchangeWorkbenchSlots Dict<I4,CLS>
++0x0100 _buildingCargos Dict<I4,CLS>
++0x0108 _subscribeEntities Dict<I4,CLS>
++0x0110 _safeDoors Dict<I4,CLS> // ★ safe doors
++0x0118 _safeClosePanels Dict<I4,CLS>
++0x0120 _vigilantNpc Dict<I4,CLS> // ★ NPCs
++0x0128 _storages Dict<I4,CLS> // ★ storages
++0x0130 _storageInventories Dict<I4,CLS>
++0x0138 _plotContainerInventories Dict<I4,CLS>
++0x0140 _plotContainers Dict<I4,CLS> // ★ plot containers
++0x0148 _shelvings Dict<I4,CLS>
++0x0150 _plots Dict<I4,CLS> // ★ player plots
++0x0158 _moneyWorkbenches Dict<I4,CLS> // ★ money laundering
++0x0160 _lootInventories Dict<I4,CLS>
++0x0168 _containerInventories Dict<I4,CLS>
++0x0170 _vehicleLootInventories Dict<I4,CLS>
++0x0178 _cargoOpenWorkbenchSlotInventories Dict<I4,CLS>
++0x0180 _bollards Dict<I4,CLS> // ★ bollards
++0x0188 _vehicleSpawnerModel Dict<I4,CLS>
++0x0190 _buildings Dict<I4,CLS> // ★ buildings
++0x0198 _enterLeaveVehicleRequests Dict<I4,CLS>
+```
+
+---
+
+## 39. Building System (Complete)
+
+### BuildingModel (instance_size=0xD8)
+Full location building entity.
+```
++0x38 Id I4 // ★ building ID
++0x40 Description CLASS
++0x48 ResetTime CLASS // loot reset timer
++0x50 CopEquipBoxes CLASS // cop equip boxes
++0x58 StaticLootObjects List<CLS> // ★ static loot
++0x60 RandomLootObjects List<CLS> // ★ random loot
++0x68 AccessEntities List<CLS>
++0x70 CamerasModel CLASS // ★ security cameras
++0x88 VigilantNpcsModel CLASS // ★ guard NPCs
++0x90 LootNodesModel CLASS // ★ loot nodes
++0x98 SecurityPanelModel CLASS // ★ security panel
++0xA0 GroupLootsModel CLASS
++0xA8 StaticCargosModel CLASS
++0xB0 RandomCargosModel CLASS
++0xB8 SafeDoorModel CLASS // ★ safe door
++0xC0 SafeClosePanelModel CLASS
++0xC8 SecurityAlarmModel CLASS // ★ alarm
++0xD0 CumulativeChargersModel CLASS
+```
+
+### BuildingData (instance_size=0xB0)
+```
++0x20 Description CLASS
++0x28 ResetTs Reactive<I8> // ★ when loot resets
++0x30 ResetEmptyAttempts Reactive<I4>
++0x38 CopEquipBoxes Dict<CLS,Reactive<BOOL>>
++0x40 RandomLootObjects Dict<CLS,CLS>
++0x48 StaticLootObjects Dict<CLS,Reactive<BOOL>> // ★ taken?
++0x50 Cameras Dict<CLS,CLS> // ★ camera data
++0x58 VigilantNpcs Dict<CLS,CLS>
++0x60 LootNodes Dict<CLS,CLS>
++0x68 CumulativeChargers Dict<CLS,CLS>
++0x70 StaticCargos Dict<CLS,Reactive<BOOL>>
++0x78 RandomCargos Dict<CLS,CLS>
++0x80 AccessEntities Dict<CLS,CLS>
++0x88 SafeDoor CLASS→SafeDoorData
++0x90 SafeClosePanel CLASS
++0x98 AlarmTs Reactive<I8> // ★ alarm time
++0xA0 IsAlarm Reactive<BOOL> // ★ alarm active
++0xA8 IsHackedSecurityPanel Reactive<BOOL> // ★ panel hacked
+```
+
+### SafeDoorData (instance_size=0x38)
+```
++0x20 IsUnlocked Reactive<BOOL> // ★ safe unlocked
++0x28 UnlockEndTs Reactive<I8> // ★ unlock timer
++0x30 IsWaitingForTransition Reactive<BOOL>
+```
+
+### MainBuildingDescription (instance_size=0xF0)
+```
++0x20 Colliders CLASS
++0x50 CollectionTableSlot CLASS
++0x58 NpcSlot CLASS // NPC trader
++0x70 CarGarage Nullable<CLS> // ★ car garage
++0x78 MoneyWorkbench CLASS // ★ money laundering
++0x80 TerrainCarveZones List<CLS>
++0x88 DefenseBlock CLASS // ★ defense system
++0x90 LaunderingCable CLASS
++0xA0 CargoWorkbenchSlots Nullable<Dict<CLS,CLS>>
++0xA8 StorageSlots Nullable<Dict<CLS,CLS>>
++0xB0 ShelvingSlots Nullable<Dict<CLS,CLS>>
++0xB8 DoorsCollection Nullable<Dict<CLS,CLS>>
++0xC0 WindowBlindsCollection Nullable<Dict<CLS,CLS>>
++0xD0 PlotContainersCollection Nullable<Dict<CLS,CLS>>
++0xE8 FirstAidCabinetSlots Nullable<Dict<CLS,CLS>>
+```
+
+### OutbuildingDescription (instance_size=0xD0)
+```
++0x58 CarGarage Nullable<CLS>
++0x60 HelicopterGarage Nullable<CLS> // ★ helicopter garage
++0x68 DefenseBlock CLASS
++0x78 StorageSlots Nullable<Dict<CLS,CLS>>
++0x80 ShelvingSlots Nullable<Dict<CLS,CLS>>
++0xA0 CargoWorkbenchSlots Nullable<Dict<CLS,CLS>>
++0xB0 CryptoWorkbenchSlots Nullable<List<CLS>>
++0xB8 CargoProductionWorkbenchSlots Nullable<List<CLS>>
++0xC8 CargoChargeWorkbenchSlots Nullable<List<CLS>>
+```
+
+### DefenseBlockDescription (instance_size=0x30)
+```
++0x20 BaseDefensePoints I4 // ★ base defense
++0x24 DefenseModuleSlotsCount I4 // ★ defense slots
++0x28 SpecialModuleSlotsCount I4 // ★ special slots
+```
+
+---
+
+## 40. Inventory & Equip System (Complete)
+
+### QuickSlotsModel (instance_size=0x30)
+Weapon quick-select system.
+```
++0x10 _equipSlots CLASS // ★ weapon equip slots
++0x18 _pockets CLASS→PocketsModel
++0x20 _contextMenuUseItemModel CLASS
++0x28 _inventoryModel CLASS // ★ player inventory
+```
+
+### PocketsModel (instance_size=0x28)
+```
++0x10 _beltItemModel CLASS
++0x18 _startPocketsCount I4 // base pocket count
++0x20 Slots CLASS // ★ pocket slots
+```
+
+### EquipSlotModel (instance_size=0x28)
+```
++0x10 Description CLASS // slot type
++0x18 ItemModel CLASS // ★ equipped item
++0x20 DurabilityModel CLASS // ★ durability
+```
+
+### InventoryModel (instance_size=0x20)
+```
++0x10 Description CLASS
++0x18 Slots CLASS // ★ all slots
+```
+
+### InventorySlotModel (instance_size=0x40)
+Full item slot with all sub-models.
+```
++0x10 Description CLASS
++0x18 ItemModel CLASS // ★ item in slot
++0x20 StackModel CLASS // ★ stack count
++0x28 AmmoModel CLASS // ★ ammo count
++0x30 DurabilityModel CLASS // ★ durability
++0x38 CumulativePointsModel CLASS // cumulative points
+```
+
+### EquipItemModel (instance_size=0x18)
+```
++0x10 _data Reactive<CLS> // ★ equipped item data
+```
+
+### ArmorModel (instance_size=0x30)
+```
++0x10 _equipSlot CLASS
++0x18 _bodyArmorSlotModel CLASS
++0x20 _amountModel CLASS // ★ armor amount
++0x28 _equipSlotsDelays CLASS
+```
+
+### InventoryCellsSizeDescription (instance_size=0x38)
+```
++0x20 LineLength I4 // ★ cells per line
++0x24 LinesCount I4 // ★ number of lines
++0x28 IsClient BOOL
++0x30 Slots List<CLS>
+```
+
+---
+
+## 41. Party System (Extended)
+
+### PartyModel Complete (instance_size=0xA0)
+```
++0x10 _partyData CLASS→PartyData
++0x18 _partyInviteModels Dict<CLS,CLS> // outgoing invites
++0x20 _partyIncomingInviteModels Dict<CLS,CLS> // incoming invites
++0x28 _partyMemberModels Dict<CLS,CLS> // ★ members
++0x30 _actualPartyInviteModels Dict<I8,CLS>
++0x38 _actualPartyMemberModels Dict<I8,CLS> // ★ by public ID
++0x40 _actualMembersAddedOrderList List<I8>
++0x48 _removedMembers List<I8>
++0x58 _regionUserPartyData CLASS
++0x60 HasParty BOOL // ★ in a party
++0x61 IsAllMembersInRealm BOOL
++0x62 IsAllMembersNotInRealm BOOL
++0x64 MembersInLocationCount I4 // ★ members in area
++0x68 PlayerPartyModel CLASS
++0x70 BecomeRobberReadyCheckEndTs I8
++0x80 CopRecruitingReadyCheckEndTs I8
++0x88 Vehicles CLASS // ★ party vehicles
++0x90 PartyLogsSource CLASS
+```
+
+### PartyData (instance_size=0x70)
+```
++0x20 Invites Dict<CLS,CLS>
++0x28 Members Dict<CLS,CLS> // ★ member data
++0x30 IsReadyCheck Reactive<BOOL> // ★ ready check active
++0x38 ReadyCheckInitiator Reactive<CLS>
++0x40 ReadyCheckEndTs Reactive<I8> // ★ ready check timer
++0x48 PartyEnterBattleMode Nullable<CLS>
++0x50 PartyEnterLocation Nullable<CLS>
++0x58 PartyEnterSector Nullable<CLS>
++0x60 PartyEnterSettlement Nullable<CLS>
++0x68 Chat CLASS // ★ party chat
+```
+
+### PartyMemberData (instance_size=0x88)
+Full data per party member.
+```
++0x20 PublicId Reactive<I8> // ★ public ID
++0x28 Nickname Reactive<STR> // ★ name
++0x30 ClanTag Reactive<STR> // ★ clan tag
++0x38 IsLeader Reactive<BOOL> // ★ is leader
++0x40 ReadyCheckStatus Reactive<CLS>
++0x48 BattleMode Reactive<CLS> // game mode
++0x50 Location Reactive<CLS> // location
++0x58 Sector Reactive<CLS> // sector
++0x60 Settlement Reactive<CLS> // settlement
++0x68 IsParticipatingInPartyEnter Reactive<BOOL>
++0x70 PlotSector Reactive<CLS>
++0x78 PlotSettlement Reactive<CLS>
++0x80 OwnedSettlements List<CLS> // ★ owned settlements
+```
+
+### RegionUserPartyData (instance_size=0x38)
+```
++0x20 PartyId Reactive<STR> // ★ party ID
++0x28 IsRequesting Reactive<BOOL> // requesting to join
++0x30 Invites Dict<CLS,CLS>
+```
+
+---
+
+## 42. Miscellaneous Entities
+
+### GrenadeModel (Extended — instance_size=0x90)
+```
++0x10 Id I4
++0x18 Description CLASS→GrenadeDescription
++0x30 Transform CLASS // ★ position
++0x38 SourceVelocity CLASS // throw velocity
++0x40 SourceTs Reactive<I8> // throw time
++0x48 FlyPhysics CLASS // flight physics
++0x50 TriggerTimerEndTs Reactive<I8> // ★ explodes at
++0x58 Trigger CLASS
++0x60 PeriodsCounter Reactive<I4> // smoke/gas periods
++0x68 RemoveTs Reactive<I8> // removal time
++0x70 Owner CLASS // ★ thrower
+```
+
+### GrenadeData (instance_size=0x58)
+```
++0x20 Description CLASS
++0x28 SourcePosition Reactive<VT> // ★ throw position
++0x30 SourceVelocity Reactive<VT> // ★ throw velocity
++0x38 SourceTs Reactive<I8>
++0x40 IsSleeping Reactive<BOOL> // grenade sleeping
++0x48 IsTriggered Reactive<BOOL> // ★ triggered/exploded
++0x50 OwnerPublicId CLASS // thrower ID
+```
+
+### AccessEntityModel (instance_size=0x38)
+```
++0x10 Id I4
++0x18 Description CLASS
++0x20 InteractPositionModel CLASS
++0x28 PositionModel CLASS // ★ position
++0x30 AccessStateModel CLASS // ★ access state
+```
+
+### AccessEntityData (instance_size=0x38)
+```
++0x28 AccessGrantEndTs Reactive<I8> // ★ access timer
++0x30 IsAccessGranted Reactive<BOOL> // ★ access granted
+```
+
+### UnlockEntityModel (instance_size=0x38)
+```
++0x10 UnlockState Reactive<CLS> // ★ lock state
++0x18 UnlockTime I8 // time to unlock
++0x20 RequirementItem CLASS // needed key
++0x28 LockpickItem CLASS // lockpick option
++0x30 SecurityAlarmDescription CLASS
+```
+
+### BreachEntityModel (instance_size=0x30)
+```
++0x18 CastTime I8 // ★ breach cast time
++0x20 BreachDuration I8 // ★ breach duration
++0x28 BreachStateEntityModel CLASS
+```
+
+### VehicleSpawnerModel (instance_size=0x38)
+```
++0x10 EntityId I4 // spawner entity
++0x18 VehicleType CLASS // car/helicopter
++0x20 Position VT (Vec3) // ★ spawn position
++0x30 VehicleSpawnerPoints CLASS
+```
+
+### EnterLeaveVehicleRequestModel (instance_size=0x28)
+```
++0x10 IsRequested BOOL // ★ requesting
++0x18 Request CLASS
++0x20 TargetEntityId I4 // ★ target vehicle
+```
+
+### SubscribeEntityModel (instance_size=0x48)
+Entity subscription/visibility system.
+```
++0x10 Id I4
++0x18 PlayerFilter Dict<I4,BOOL>
++0x20 ShouldCheckDistance Dict<I4,BOOL>
++0x28 PositionModel CLASS // ★ entity position
++0x30 StartSubscribeSqrDistance R4 // ★ subscribe range²
++0x34 StopSubscribeSqrDistance R4 // ★ unsubscribe range²
++0x38 NeedRaycastOnStartSubscribe BOOL
++0x40 Subscribers List<I4> // ★ subscribed entities
+```
+
+---
+
+## 43. Workbench & Production
+
+### CargoProductionWorkbenchModel (instance_size=0x68)
+```
++0x40 Recipe Reactive<CLS> // ★ current recipe
++0x48 EndTs Reactive<I8> // ★ production end
++0x50 ResultCountLeft Reactive<I4> // ★ remaining count
++0x58 Upgrades CLASS
++0x60 ResultCargoSlots Dict<CLS,CLS>
+```
+
+### CargoChargeWorkbenchModel (instance_size=0x58)
+```
++0x40 CargoInventoryModel CLASS // ★ cargo inventory
++0x48 LastUpdateTsModel Reactive<I8> // ★ last update
++0x50 Upgrades CLASS
+```
+
+### CargoExchangeWorkbenchModel (instance_size=0x58)
+```
++0x40 Slots Dict<CLS,CLS> // ★ exchange slots
++0x48 SpeedupUpgradeSlotModels Dict<CLS,Reactive<CLS>>
++0x50 AdditionalSlotUpgradeSlotModels Dict<CLS,Reactive<CLS>>
+```
+
+### MoneyWorkbenchDescription (instance_size=0x30)
+```
++0x20 MaxDirtyCashAmount I4 // ★ max dirty cash
++0x24 SpeedupUpgradesCount I4 // upgrade count
+```
+
+### CumulativeChargerModel (instance_size=0x20)
+```
++0x10 Description CLASS
++0x18 ChargeReady Reactive<BOOL> // ★ charge ready
+```
+
+### LaunderingCableModel (instance_size=0x20)
+```
++0x10 _data Reactive<BOOL> // ★ cable connected
+```
+
+---
+
+## 44. NPC & Location Systems
+
+### LocationNpcDescription (instance_size=0x80)
+NPC trader/guard configuration.
+```
++0x20 EntityId I4 // ★ NPC entity ID
++0x30 Position VT (Vec3) // ★ NPC position
++0x3C Orientation VT (Vec4) // NPC facing
++0x50 TraderInventoryFunc Lazy<CLS> // ★ shop inventory
++0x58 VigilantNpcDescription CLASS // guard config
++0x60 InteractDescription CLASS
++0x68 InteractPoint VT (Vec3) // interact position
+```
+
+### LocationEventModel (Extended)
+```
++0x20 PlayerRole CLASS // role restriction
++0x50 BuildingOwnerDescription CLASS // building context
++0x58 CreateStartNotification BOOL
++0x5C EntityId I4 // event entity ID
+```
+
+### LocationEvent (instance_size=0x30)
+```
++0x18 IsStarted BOOL // ★ event started
++0x20 EventName STR // ★ event name
++0x28 Icon CLASS // map icon
+```
+
+### StaticMapMarkerModel (instance_size=0x20)
+```
++0x10 Position VT (Vec3) // ★ 3D position
++0x1C MarkerType VT (enum) // ★ marker type
+```
+
+---
+
+## 45. BattleCharacterStateModel & Sub-States
+
+### BattleCharacterStateModel (instance_size=0x40)
+Access: BattleCharacterModel+0x1E8. Aggregates all character states.
+```
++0x10 _isDeadModel Reactive<BOOL> // ★ is dead
++0x18 _inVehicleModel CLASS→InVehicleModel
++0x20 _characterHiddenModel CLASS
++0x28 _arrestTargetModel CLASS→ArrestTargetModel
++0x30 _knockoutModel CLASS→KnockoutModel
++0x38 _characterControllerState Reactive<CLS> // ground/air/water
+```
+
+### FireModel (instance_size=0x28)
+Access: BattleCharacterModel+0xC0.
+```
++0x10 _isFiring Reactive<BOOL> // ★ is firing
++0x18 _shotEndTs Reactive<I8> // shot end time
++0x20 ShotTimeOffset I4
++0x24 ShotSimulatedTimeOffset I4
+```
+
+### WeaponReloadModel (instance_size=0x20)
+Access: BattleCharacterModel+0x158.
+```
++0x10 _state Reactive<CLS> // ★ reload state
++0x18 _endTs Reactive<I8> // ★ reload end time
+```
+
+### ItemActionProcessModel (instance_size=0x28)
+Access: BattleCharacterModel+0x188.
+```
++0x10 _itemActionType Reactive<CLS> // ★ action type
++0x18 _castProcess Reactive<BOOL> // ★ casting
++0x20 _processEndTs Reactive<I8> // ★ cast end time
+```
+
+### SurrenderModel (instance_size=0x20)
+```
++0x10 _surrenderStateModel CLASS→SurrenderStateModel
++0x18 _cooldownTs Reactive<I8> // surrender cooldown
+```
+
+### SurrenderStateModel (instance_size=0x18)
+```
++0x10 _ts Reactive<I8> // ★ surrender time
+```
+
+### EmotionModel (instance_size=0x30)
+Access: BattleCharacterModel+0x2E8.
+```
++0x10 _emotion Reactive<CLS> // ★ current emotion
++0x18 _endTs Reactive<I8> // ★ emotion end
++0x20 PreCastDuration I8
++0x28 CastDuration I8
+```
+
+### BattleCameraModel (instance_size=0x68)
+Access: BattleModel+0x358.
+```
++0x10 Position VT (Vec3) // ★ camera XYZ
++0x1C Orientation VT (Vec4) // camera quaternion
++0x3C Forward VT (Vec3) // ★ forward vector
++0x48 Right VT (Vec3)
++0x54 Up VT (Vec3)
++0x60 DistanceToFollowTarget R4 // camera distance
+```
+
+### ConnectionStatsModel (instance_size=0x20)
+Access: BattleModel+0xC8.
+```
++0x10 MaxCount I4
++0x14 MaxValue I4
++0x18 States List<VT> // connection states
+```
+
+### CharacterControllerData (instance_size=0x70)
+Physics movement data. Access via BattleCharacterPrivateData+0x1A8.
+```
++0x20 LastInputVelocityX Reactive<R4> // ★ X velocity
++0x28 LastInputVelocityY Reactive<R4> // ★ Y velocity
++0x30 LastInputVelocityZ Reactive<R4> // ★ Z velocity
++0x38 AirVelocityY Reactive<R4> // ★ vertical air speed
++0x40 AirControlVelocityX Reactive<R4>
++0x48 AirControlVelocityZ Reactive<R4>
++0x50 CapsuleColliderRadius Reactive<R4>
++0x58 CapsuleColliderLength Reactive<R4> // character height
++0x60 CapsuleColliderDistToGround Reactive<R4>
++0x68 StuckInFallingStateCounter Reactive<U1>
+```
+
+### CopInfoModel (instance_size=0x20)
+```
++0x10 _arrestedBagTrigger Reactive<I4>
++0x18 _changeRoleCooldownEndTs Reactive<I8> // ★ role change cooldown
+```
+
+### BribeModel (instance_size=0x18)
+```
++0x10 _coinsAmount Reactive<I4> // ★ bribe amount offered
+```
+
+---
+
+## 46. Complete Access Chains (How to Read Everything)
+
+### Reading LOCAL PLAYER Health
+```c
+game_model = read_ptr(game + 0xD8); // GameModel
+battle_model = read_ptr(game_model + 0x10); // BattleModel
+battle_ent = read_ptr(battle_model + 0x90); // BattleEntitiesModel
+wem = read_ptr(battle_ent + 0x60); // WorldEntitiesModel
+player_ent = read_ptr(battle_ent + 0xD0); // PlayerEntityModel
+my_public_id = read_i64(player_ent + 0x28); // my PublicId
+
+// Find my BattleCharacterModel in WEM dict
+chars_dict = read_ptr(wem + 0x18); // _battleCharacters Dict<I4,CLS>
+// iterate dict to find my entity ID, get BattleCharacterModel
+
+bcm_data = read_ptr(bcm + 0x40); // BattleCharacterData
+private_data = read_ptr(bcm_data + 0x28); // PrivateData
+health_react = read_ptr(private_data + 0x38); // Health Reactive<I4>
+health = read_i32(health_react + 0x18); // actual HP value
+```
+
+### Reading ALL ENEMY PLAYERS (ESP)
+```c
+chars_dict = read_ptr(wem + 0x18); // _battleCharacters
+entries = read_ptr(chars_dict + 0x18); // entries array
+count = read_i32(chars_dict + 0x20); // entry count
+for (int i = 0; i < count; i++) {
+int entity_id = read_i32(entries + 0x28 + i * 0x18);
+ptr bcm = read_ptr(entries + 0x30 + i * 0x18); // BattleCharacterModel
+if (entity_id == my_entity_id) continue; // skip self
+
+// Position (from CommonData)
+ptr data = read_ptr(bcm + 0x40); // BattleCharacterData
+ptr common = read_ptr(data + 0x20); // CommonData
+ptr pos_react = read_ptr(common + 0x28); // Position Reactive<VT>
+float x = read_f32(pos_react + 0x18); // X (Vec3 inline)
+float y = read_f32(pos_react + 0x1C); // Y
+float z = read_f32(pos_react + 0x20); // Z
+
+// Nickname
+ptr nick_react = read_ptr(bcm + 0x1C0); // Nickname Reactive<STR>
+ptr nick_str = read_ptr(nick_react + 0x18); // Il2CppString*
+// string at nick_str + 0x14 (length at +0x10, chars at +0x14)
+
+// Health (from PrivateData — only for self)
+// For enemies: use IsDead from CommonData+0xE0
+
+// IsDead
+ptr dead_react = read_ptr(common + 0xE0); // IsDead Reactive<BOOL>
+bool is_dead = read_bool(dead_react + 0x18);
+
+// Role (cop/robber)
+ptr role_react = read_ptr(common + 0x20); // Role Reactive<CLS>
+
+// IsFiring
+ptr fire_react = read_ptr(common + 0x68); // IsFiring Reactive<BOOL>
+bool firing = read_bool(fire_react + 0x18);
+
+// Vehicle
+ptr veh_react = read_ptr(common + 0xF0); // VehicleEntityId Reactive<I4>
+int veh_id = read_i32(veh_react + 0x18); // 0 = not in vehicle
+
+// Bones (for skeleton ESP)
+ptr skeleton = read_ptr(bcm + 0x138); // SkeletonModel
+ptr bones_arr = read_ptr(skeleton + 0x18); // _bonesData SZARRAY
+}
+```
+
+### Reading ALL VEHICLES
+```c
+cars_dict = read_ptr(wem + 0x60); // _cars Dict<I4,CLS>
+heli_dict = read_ptr(wem + 0x68); // _helicopters Dict<I4,CLS>
+// iterate car dict → CarModel per entry:
+// CarModel+0x30 → Position Reactive<VT> (via CarData)
+// CarData at car_model's data field
+```
+
+### Reading ALL CONTAINERS/LOOT
+```c
+containers = read_ptr(wem + 0x20); // _containers Dict<I4,CLS>
+loots = read_ptr(wem + 0x38); // _loots Dict<I4,CLS>
+// Container: +0x28 PositionModel, +0x30 UnlockState, +0x38 IsEmpty
+// Loot: +0x20 Transform → TransformModel (has XYZ)
+```
+
+### Reading COINS & ECONOMY
+```c
+pbm = read_ptr(battle_ent + 0x18); // PlayerBattleModel
+coins_model = read_ptr(pbm + 0x88); // CoinsModel
+coins_react = read_ptr(coins_model + 0x10); // _coinsData Reactive<I4>
+coins = read_i32(coins_react + 0x18); // actual coin value
+
+crypto_react = read_ptr(read_ptr(pbm + 0x10) + 0xB8); // PlayerBattleData.CryptoCoins
+crypto = read_i32(crypto_react + 0x18);
+```
+
+### Reading PARTY MEMBERS
+```c
+global_model = read_ptr(game_model + 0x30); // GlobalModel
+party_model = read_ptr(global_model + 0xC8); // PartyModel
+has_party = read_bool(party_model + 0x60); // HasParty
+if (has_party) {
+members_dict = read_ptr(party_model + 0x38); // Dict<I8, CLS>
+// iterate → PartyMemberModel for each member
+// PartyMemberData: +0x28 Nickname, +0x38 IsLeader
+}
+```
+
+### Reading BUILDING LOOT RESET TIMER
+```c
+buildings = read_ptr(wem + 0x190); // _buildings Dict<I4,CLS>
+// iterate → BuildingModel → BuildingData
+// BuildingData+0x28 → ResetTs Reactive<I8> = when loot respawns
+// BuildingData+0xA0 → IsAlarm Reactive<BOOL>
+```
+
+### Reading DOORS & SECURITY
+```c
+doors = read_ptr(wem + 0x48); // _doors Dict<I4,CLS>
+alarms = read_ptr(wem + 0x30); // _securityAlarms Dict<I4,CLS>
+cameras = through BuildingData+0x50 // Cameras dict
+panels = read_ptr(wem + 0xB8); // _securityPanels
+```
+
+### Reading KNOCKOUT/DEATH INFO
+```c
+knockout = read_ptr(bcm + 0x2A0); // KnockoutModel
+killer_name = read_string(read_ptr(knockout + 0x38)); // KillerNickname
+killer_clan = read_string(read_ptr(knockout + 0x40)); // KillerClanTag
+weapon_cls = read_ptr(knockout + 0x50); // Weapon used
+is_cuffed = read_bool(knockout + 0x72); // IsHandcuffed
+```
+
+### Reading TIME & SERVER STATE
+```c
+time_model = read_ptr(battle_model + 0x38); // TimeModel
+server_now = read_ptr(time_model + 0x58); // ServerNow CLASS
+sim_now = read_ptr(time_model + 0x60); // SimulatedNow CLASS
+player_now = read_ptr(time_model + 0x68); // PlayerNow CLASS
+tick_period = read_i32(time_model + 0x10); // ServerTickPeriod (ms)
+```
+
+---
+
+## Updated Final Totals
+
+| Category | Structures Mapped | Key Fields |
+|----------|-------------------|------------|
+| Character Core (BCM/BCD) | 10+ classes | 350+ fields |
+| Character Sub-Models | 20+ classes | 100+ fields |
+| Combat / Shot / Damage | 15+ classes | 80+ fields |
+| Weapon & Item Descriptions | 15+ classes | 100+ fields |
+| Vehicle System (Car/Heli) | 25+ classes | 200+ fields |
+| World Entities (WEM) | 25+ classes | 150+ fields |
+| Building & Security | 12+ classes | 100+ fields |
+| Player Economy (PBM/PBD) | 15+ classes | 150+ fields |
+| Party & Social | 12+ classes | 80+ fields |
+| Clan System | 8+ classes | 60+ fields |
+| Workbench & Production | 6+ classes | 30+ fields |
+| Game State & Connection | 8+ classes | 50+ fields |
+| UI, Map, NPC | 10+ classes | 40+ fields |
+| **Total** | **~190+ classes** | **~1500+ fields** |
+
+**75+ implementable features identified across S+/S/A/B/C tiers.**
+
+### NEW Features Added (Tier S/A/B)
+| # | Feature | Key Offsets | Complexity |
+|---|---------|-------------|------------|
+| 48 | Shot Hit Info | HitData+0x20/28/30 | Medium |
+| 49 | Heal Item Timer | UsableItemDesc+0x30/68 | Low |
+| 50 | Vehicle Wheel Physics | CarWheelData+0x28/38/48 | Medium |
+| 51 | Car Steering Angle | CarSteeringData+0x20 | Low |
+| 52 | Car Gear/Transmission | CarTransmissionData+0x20/28 | Low |
+| 53 | Vehicle Trunk Info | VehicleTrunkModel+0x20/38/40 | Medium |
+| 54 | Building Loot Reset Timer | BuildingData+0x28 | Low |
+| 55 | Building Alarm Status | BuildingData+0x98/A0/A8 | Low |
+| 56 | Safe Door Timer | SafeDoorData+0x20/28 | Low |
+| 57 | Full WEM Entity Scan | WEM 50+ dicts | High |
+| 58 | Active Heal Effects | TimeEffectsModel+0x18 | Medium |
+| 59 | Cargo Production Timer | CargoProdWB+0x40/48/50 | Medium |
+| 60 | Party Ready Check | PartyData+0x30/40 | Low |
+| 61 | Access Entity Status | AccessEntityData+0x28/30 | Low |
+| 62 | Entity Subscribe Range | SubscribeEntity+0x30/34 | Low |
+| 63 | Death/Killer Info | PBD+0xE8/F0/100/108 | Low |
+| 64 | Respawn Timer | PBM+0x160 | Low |
+| 65 | Weapon Stats Display | WeaponDesc+0x20/30/3C | Low |
+| 66 | Container Drill Timer | Container+0x40 | Low |
+| 67 | Dropped Loot ESP | LootData+0x28/30/38 | Medium |
+| 68 | Plot Owner Lookup | PlotData+0x28 | Low |
+| 69 | Clan Member Tracker | ClanMemberData+0x28/48 | Medium |
+| 70 | Clan Battle Status | ClanBattleData+0x20/28/50 | Medium |
+| 71 | Mail/Reward Checker | MailData+0x30/50/58 | Low |
+| 72 | Battle Pass Status | BPData+0x20/40 | Low |
+| 73 | Emotion/Emote Tracker | EmotionModel+0x10/18 | Low |
+| 74 | Camera Position Read | BattleCameraModel+0x10/3C | Low |
+| 75 | Arrest/Handcuff State | ArrestTarget+0x10/28/72 | Low |
+| 76 | Car Speed/RPM/Gear HUD | CarEngineModel+0x30/34/38 | Low |
+| 77 | Full Customization Read | CustomizationData+0x20..0x138 | Medium |
+| 78 | Inventory Item Details | InvItemDesc+0x20/2C/30/90 | Medium |
+| 79 | Input State Monitor | BattleInputModel+0x10..0xF0 | Medium |
+| 80 | Player Movement Data | MovementData+0x10..0x30 | Low |
+| 81 | Sprint State Tracker | SprintModel+0x10/18/20 | Low |
+| 82 | Roulette Phase/Winner | RouletteModel+0x20/28/30 | Low |
+| 83 | Location Event Timer | LocationEventModel+0x28/30/38 | Medium |
+| 84 | Security Panel Hack | SecurityPanelModel+0x10 | Low |
+| 85 | Melee Hit Detection | MeleeAttackModel+0x10/18 | Low |
+| 86 | Vehicle Seat Info | VehicleSeatDesc+0x10/14/2C | Low |
+| 87 | Bollard State | BollardModel+0x10/18 | Low |
+| 88 | Loot Node State | LootNodeModel+0x20/30 | Low |
+| 89 | Metal Detector Signal | MetalDetectorModel+0x28 | Low |
+| 90 | Mail Rewards Checker | MailData+0x48..0xA8 | Medium |
+| 91 | BattlePass Progress | BPData+0x20/30/38/40 | Low |
+| 92 | Achievement Tracker | AchievementsData+0x20/28 | Low |
+| 93 | Voice Chat Rooms | VoiceChatGlobal+0x10 | Low |
+| 94 | AntiCheat Status | EosGlobalModel+0x10/28 | Low |
+| 95 | Chat System Access | ChatsModel+0x18..0x40 | Medium |
+
+---
+
+## 47. Vehicle Complete — CarModel (0x248), HelicopterModel (0x190)
+
+### CarModel (0x248) — ns=Models.Models.Car
+Full vehicle entity model with physics, seats, engine, upgrades.
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | Id | I4 | Entity ID |
+| +0x14 | BodyId | VALUETYPE | Physics body reference |
+| +0x30 | CharacterOwner | CLASS | Owner character ref |
+| +0x38 | PartyOwner | CLASS | Party owner ref |
+| +0x48 | OwnerRole | Reactive\<CLASS\> | Cop/Robber ownership |
+| +0x78 | Description | CLASS | → CarDescription |
+| +0x80 | SuspensionSettings | CLASS | Live suspension |
+| +0x88 | TireFrictionSettings | CLASS | Live tire friction |
+| +0x90 | SteeringSettings | CLASS | Live steering |
+| +0x98 | TransmissionSettings | CLASS | Live transmission |
+| +0xC0 | Transform | CLASS | → TransformModel (position/rotation) |
+| +0xC8 | LinearVelocity | CLASS | Speed vector |
+| +0xD0 | AngularVelocity | CLASS | Rotation speed |
+| +0xD8 | Wheels | CLASS | → CarWheelModel collection |
+| +0xE0 | Seats | CLASS | → VehicleSeatsModel |
+| +0xE8 | Steering | CLASS | → CarSteeringModel |
+| +0xF0 | Transmission | CLASS | → CarTransmissionModel |
+| +0xF8 | Engine | CLASS | → CarEngineModel |
+| +0x128 | HandBrake | Reactive\<BOOL\> | Handbrake active |
+| +0x130 | Burnout | Reactive\<BOOL\> | Burnout active |
+| +0x138 | HitBoxAccess | CLASS | Vehicle hitbox |
+| +0x1D0 | SirenModel | CLASS | Police siren |
+| +0x1D8 | IsStuckInSurface | Reactive\<BOOL\> | Stuck detection |
+| +0x1E0 | IsHornEnabled | Reactive\<BOOL\> | Horn active |
+| +0x1E8 | IsAvailableToFlip | Reactive\<BOOL\> | Can flip vehicle |
+| +0x1F8 | HasFreeCargoSlot | Reactive\<BOOL\> | Has cargo space |
+| +0x200 | HasCargo | Reactive\<BOOL\> | Carrying cargo |
+| +0x208 | IsUnowned | Reactive\<BOOL\> | No owner |
+| +0x218 | RadioStation | CLASS | Current radio |
+| +0x220 | DirtLevel | CLASS | Vehicle dirtiness |
+| +0x240 | IsRented | Reactive\<BOOL\> | Is rented vehicle |
+
+### CarEngineModel (0x48) — ns=Game.Battle.EntityModel.Car
+**Key for vehicle HUD — RPM, Speed, Gear, Power.**
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | IsOn | BOOL | Engine running |
+| +0x18 | StartEngineTs | I8 | Engine start time |
+| +0x20 | FinishStartingEngineTs | I8 | Cranking end time |
+| +0x28 | CurrentGear | I4 | Active gear (0=N,1-6=fwd,-1=rev) |
+| +0x2C | GearShift | BOOL | In gear shift |
+| +0x30 | RPM | I4 | Engine RPM |
+| +0x34 | RoundSpeed | I4 | Rounded speed |
+| +0x38 | Speed | R4 | **Exact speed float** |
+| +0x3C | Power | R4 | Engine power output |
+| +0x40 | HandBreak | I4 | Handbrake force |
+| +0x44 | TimePastFromMaxSpeed | R4 | Time above max speed |
+
+**Access**: CarModel+0xF8 → CarEngineModel
+
+### CarSteeringModel (0x28) — ns=Models.Models.CarSteering
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | _angle | Reactive\<R4\> | Current steering angle |
+| +0x18 | _forceSteeringToLeft | Reactive\<BOOL\> | Forced left |
+| +0x20 | _forceSteeringEndTs | Reactive\<I8\> | Force end time |
+
+### CarWheelModel (0x48) — ns=Models.Models.CarWheelModel
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | Description | CLASS | Wheel description |
+| +0x18 | SpringLength | CLASS | Suspension compression |
+| +0x20 | IsTouchGround | Reactive\<BOOL\> | Wheel on ground |
+| +0x28 | GroundSurfaceType | Reactive\<U1\> | Surface enum |
+| +0x30 | SlipRatio | CLASS | Tire slip longitudinal |
+| +0x38 | SlipAngle | CLASS | Tire slip lateral |
+
+### HelicopterModel (0x190) — ns=Models.Models.Helicopter
+Similar to CarModel but with helicopter-specific controls.
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | Id | I4 | Entity ID |
+| +0x30 | ThrustInput | CLASS | Vertical input |
+| +0x38 | TiltInput | CLASS | Tilt control |
+| +0x40 | RotationInput | CLASS | Yaw control |
+| +0x48 | Description | CLASS | → HelicopterDescription |
+| +0x70 | Transform | CLASS | Position/rotation |
+| +0x78 | LinearVelocity | CLASS | Speed vector |
+| +0x80 | AngularVelocity | CLASS | Rotation speed |
+| +0x90 | Seats | CLASS | Seat management |
+| +0x98 | Engine | CLASS | Engine state |
+| +0xD0 | ControlOwner | CLASS | Current controller |
+| +0xE8 | OwnerRole | Reactive\<CLASS\> | Cop/Robber |
+| +0x128 | IsWarped | Reactive\<BOOL\> | Teleported |
+| +0x130 | IsUnowned | Reactive\<BOOL\> | No owner |
+| +0x140 | HasFreeCargoSlot | Reactive\<BOOL\> | Cargo space |
+| +0x148 | HasCargo | Reactive\<BOOL\> | Carrying cargo |
+| +0x168 | RadioStation | CLASS | Radio |
+| +0x188 | IsRented | Reactive\<BOOL\> | Rented |
+
+### Car Physics Descriptions (Static Config)
+
+**CarPhysicsDescription (0x78)** — Mass, gravity, inertia:
+| Offset | Name | Type |
+|--------|------|------|
+| +0x20 | InertiaBoxShapeSize | VALUETYPE (Vector3) |
+| +0x2C | Mass | R4 |
+| +0x30 | Gravity | R4 |
+| +0x34 | CenterOfMassBiasAlongZ | R4 |
+| +0x3C | DownForceCoefficient | R4 |
+
+**CarHandlingDescription (0x50)** — Speed limits, braking:
+| Offset | Name | Type |
+|--------|------|------|
+| +0x20 | DriveAxleBias | R4 |
+| +0x24 | BrakeAxleBias | R4 |
+| +0x28 | HandBreakAcceleration | R4 |
+| +0x2C | ForwardMaxVelocity | R4 |
+| +0x30 | BackwardMaxVelocity | R4 |
+
+**CarTransmissionDescription (0x48)** — Gears:
+| Offset | Name | Type |
+|--------|------|------|
+| +0x20 | ForwardGears | hashset\<CLASS\> |
+| +0x28 | DriveForceAcceleration | R4 |
+| +0x2C | ReverseDriveForceAcceleration | R4 |
+| +0x30 | BrakeForceAcceleration | R4 |
+| +0x38 | GearShiftDuration | I8 |
+
+---
+
+## 48. Customization & Skins
+
+### CustomizationData (0x140) — ns=Models.Data
+**Complete character appearance — all cosmetic slots as Reactive values.**
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x20 | [removed] | Reactive\<CLASS\> | Male/Female |
+| +0x28 | Beard | Reactive\<CLASS\> | Beard style |
+| +0x30 | Body | Reactive\<CLASS\> | Body skin (male) |
+| +0x38 | Hair | Reactive\<CLASS\> | Hair style |
+| +0x40 | Head | Reactive\<CLASS\> | Head model |
+| +0x48 | HairColor | Reactive\<CLASS\> | Hair color |
+| +0x50 | HairExtraColor | Reactive\<CLASS\> | Hair highlights |
+| +0x58 | EyebrowsColor | Reactive\<CLASS\> | Eyebrow color |
+| +0x60 | BeardColor | Reactive\<CLASS\> | Beard color |
+| +0x68 | BeardExtraColor | Reactive\<CLASS\> | Beard highlights |
+| +0x70 | SkinColor | Reactive\<CLASS\> | Skin tone |
+| +0x78 | Bag | Reactive\<CLASS\> | Bag skin |
+| +0x80 | Mask | Reactive\<CLASS\> | Mask skin |
+| +0x88 | EyeColor | Reactive\<CLASS\> | Eye color |
+| +0x90 | Mark | Reactive\<CLASS\> | Face mark |
+| +0x98 | Keychain | Reactive\<CLASS\> | Keychain |
+| +0xA0 | Tattoo | Reactive\<CLASS\> | Tattoo selection |
+| +0xA8 | TattooGrade | Reactive\<I4\> | Tattoo tier |
+| +0xB0 | FBody | Reactive\<CLASS\> | Female body skin |
+| +0xB8 | FHair | Reactive\<CLASS\> | Female hair |
+| +0xC0 | FHead | Reactive\<CLASS\> | Female head |
+| +0xC8 | FHairColor | Reactive\<CLASS\> | Female hair color |
+| +0xD0 | FHairExtraColor | Reactive\<CLASS\> | Female highlights |
+| +0xD8 | FEyebrowsColor | Reactive\<CLASS\> | Female eyebrow color |
+| +0xE0 | FSkinColor | Reactive\<CLASS\> | Female skin tone |
+| +0xE8 | FBag | Reactive\<CLASS\> | Female bag |
+| +0xF0 | FMask | Reactive\<CLASS\> | Female mask |
+| +0xF8 | FEyeColor | Reactive\<CLASS\> | Female eye color |
+| +0x100 | FMakeup | Reactive\<CLASS\> | Makeup style |
+| +0x108 | FMakeupEyeColor | Reactive\<CLASS\> | Eye makeup color |
+| +0x110 | FMakeupLipColor | Reactive\<CLASS\> | Lip color |
+| +0x118 | FMark | Reactive\<CLASS\> | Female face mark |
+| +0x120 | FKeychain | Reactive\<CLASS\> | Female keychain |
+| +0x128 | FTattoo | Reactive\<CLASS\> | Female tattoo |
+| +0x130 | FTattooGrade | Reactive\<I4\> | Female tattoo tier |
+| +0x138 | IsShowMaskEnabled | Reactive\<BOOL\> | Mask visible toggle |
+
+**Access**: BattleCharacterModel → _customizationModel → CustomizationModel+0x10 → CustomizationData
+OR: RegionUserModel+0xC0 → CustomizationModel → CustomizationData
+
+### CharacterCustomizationModel (0x48) — ns=Game.Global.SkinCenter.Customization.Models
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | IsBagVisible | BOOL | |
+| +0x11 | IsBagStrapVisible | BOOL | |
+| +0x12 | IsMaskVisible | BOOL | |
+| +0x13 | IsCopEquipVisible | BOOL | |
+| +0x14 | IsPrisonerEquipVisible | BOOL | |
+| +0x15 | IsNaked | BOOL | |
+| +0x16 | ForceBald | BOOL | |
+| +0x18 | IsTattooAnimationVisible | BOOL | |
+| +0x1C | TattooGrade | I4 | |
+| +0x20 | ConstrictionProgress | R4 | |
+
+### WeaponSkinDescription (0x40) — ns=Models.References.Weapon
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x28 | IsDefault | BOOL | Default skin? |
+| +0x29 | IsAvailableOnStart | BOOL | Free? |
+| +0x2C | CryptoCoinsPrice | I4 | Skin price |
+| +0x30 | CompensationCryptoCoins | I4 | Refund amount |
+| +0x34 | ImprisonmentYearsRequired | I4 | Prison years required |
+| +0x38 | IsHidden | BOOL | Hidden from shop |
+
+### TattooDescription (0x30) — ns=Models.References.Tattoo
+
+| Offset | Name | Type |
+|--------|------|------|
+| +0x20 | GradeImprisonmentYears | hashset\<I4\> |
+| +0x28 | IsAvailable | BOOL |
+| +0x29 | IsHidden | BOOL |
+| +0x2A | NoTattoo | BOOL |
+
+---
+
+## 49. Inventory Deep — InventoryItemDescription (0x1E8)
+
+### InventoryItemDescription (0x1E8) — ns=Models.References.Inventory
+**Master class for ALL items in the game — weapons, armor, tools, keys, vehicles, buildings.**
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x20 | Type | VALUETYPE | Item type enum |
+| +0x24 | CellsSize | VALUETYPE | Inventory grid size (CountX+0x10, CountY+0x14) |
+| +0x2C | StackSize | I4 | Max stack |
+| +0x30 | Rarity | VALUETYPE | Item rarity enum |
+| +0x34 | IsStackable | BOOL | |
+| +0x38 | UsableItemFunc | Lazy\<CLASS\> | → UsableItemDescription |
+| +0x40 | ThrowableItemFunc | Lazy\<CLASS\> | → ThrowableItemDescription |
+| +0x48 | ArmorFunc | Lazy\<CLASS\> | → ArmorDescription |
+| +0x50 | WeaponFunc | Lazy\<CLASS\> | → WeaponDescription |
+| +0x58 | InventoryLines | I4 | Lines when expanded |
+| +0x5C | IsBackpack | BOOL | Is a backpack |
+| +0x60 | PocketCount | I4 | Pocket slots |
+| +0x64 | IsBelt | BOOL | Is a belt |
+| +0x68 | AmmoFunc | Lazy\<CLASS\> | → AmmoDescription |
+| +0x70 | IsKey | BOOL | Is a key item |
+| +0x78 | BasePriceFunc | Lazy\<I4\> | Base price |
+| +0x88 | SellPriceFunc | Lazy\<I4\> | Sell price |
+| +0x90 | Durability | I4 | Max durability |
+| +0x94 | HasDurability | BOOL | Has durability |
+| +0x95 | IsSellAvailable | BOOL | Can sell |
+| +0x98 | CarFunc | Lazy\<CLASS\> | → CarDescription (vehicles) |
+| +0xA0 | HelicopterFunc | Lazy\<CLASS\> | → HelicopterDescription |
+| +0xA8 | MainBuildingDescriptionFunc | Lazy\<CLASS\> | Building item |
+| +0xB0 | CompoundWallDescriptionFunc | Lazy\<CLASS\> | Wall item |
+| +0xB8 | OutbuildingDescriptionFunc | Lazy\<CLASS\> | Outbuilding item |
+| +0xC0 | CollectionTableFunc | Lazy\<CLASS\> | Collection table |
+| +0xE0 | StorageDescriptionFunc | Lazy\<CLASS\> | → StorageDescription |
+| +0x168 | CumulativeItemDescriptionFunc | Lazy\<CLASS\> | Cumulative items |
+| +0x1B8 | CryptoWorkbenchDescriptionFunc | Lazy\<CLASS\> | Crypto workbench |
+| +0x1C0 | VideoCardDescriptionFunc | Lazy\<CLASS\> | Video card for crypto |
+| +0x1D8 | RouletteChipDescriptionFunc | Lazy\<CLASS\> | Roulette chip |
+| +0x1E0 | BoltCutterDescriptionFunc | Lazy\<CLASS\> | Bolt cutter tool |
+
+### InventorySlotModel (0x40) — ns=Models.Models.InventorySlotModel
+Each slot in a character's inventory.
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | Description | CLASS | → InventoryItemDescription |
+| +0x18 | ItemModel | CLASS | Item reference |
+| +0x20 | StackModel | CLASS | Stack count |
+| +0x28 | AmmoModel | CLASS | Ammo in magazine |
+| +0x30 | DurabilityModel | CLASS | Current durability |
+| +0x38 | CumulativePointsModel | CLASS | Cumulative points |
+
+**Access**: BattleCharacterModel → _inventoryModel → InventoryModel+0x18 → Slots (List of InventorySlotModel)
+
+### AmmoDescription (0x30) — ns=Models.References.Inventory
+
+| Offset | Name | Type |
+|--------|------|------|
+| +0x20 | BasePrice | I4 |
+| +0x28 | SellPriceModifierFunc | Lazy\<CLASS\> |
+
+### EquipSlotDescription (0x48) — ns=Models.References.Inventory
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x08 | Vest | CLASS | Vest slot |
+| +0x10 | Backpack | CLASS | Backpack slot |
+| +0x18 | Belt | CLASS | Belt slot |
+| +0x20 | Weapon0 | CLASS | Primary weapon |
+| +0x28 | Weapon1 | CLASS | Secondary weapon |
+| +0x40 | HasEquipDelay | BOOL | |
+| +0x41 | HasAmmo | BOOL | |
+| +0x42 | HasArmor | BOOL | |
+| +0x43 | HasArmorOrAmmo | BOOL | |
+
+---
+
+## 50. Input & Movement
+
+### BattleInputModel (0xF8) — ns=Models.Prediction.BattleInput
+**Complete player input state — movement, aiming, shooting, actions.**
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | _moveDirection | VALUETYPE | Move vector (x,y) |
+| +0x18 | _lookDirection | VALUETYPE | Look vector |
+| +0x20 | _tiltDirection | VALUETYPE | Tilt/lean vector |
+| +0x30 | _targetAiming | BOOL | ADS active |
+| +0x34 | IsShot | BOOL | Shot fired this frame |
+| +0x35 | IsFirstShotInQueue | BOOL | First shot (recoil) |
+| +0x38 | ShotLookOffset | I4 | Recoil offset |
+| +0x48 | SprintInput | CLASS | Sprint state |
+| +0x50 | IsWeaponReload | BOOL | Reloading |
+| +0x58 | CrouchInput | CLASS | Crouch state |
+| +0x60 | IsJump | BOOL | Jump pressed |
+| +0xC8 | IsStopWeaponReload | BOOL | Cancel reload |
+| +0xD8 | IsSurrenderCommandInput | BOOL | Surrender |
+| +0xD9 | IsInteractInput | BOOL | Interact pressed |
+| +0xDA | IsCarHornInput | BOOL | Horn pressed |
+| +0xDB | IsCarBurnoutInput | BOOL | Burnout input |
+| +0xDC | IsMeleeAttackInput | BOOL | Melee attack |
+| +0xDD | IsDropCargoInput | BOOL | Drop cargo |
+
+### BattleInputData (0x108) — Serialized input snapshot
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | Ts | I8 | Timestamp |
+| +0x18 | IsMoveInput | BOOL | Has movement |
+| +0x1C | X | R4 | Move X |
+| +0x20 | Y | R4 | Move Y |
+| +0x24 | IsLookDirectionInput | BOOL | Has look |
+| +0x28 | Lx | R4 | Look X |
+| +0x2C | Ly | R4 | Look Y |
+| +0x30 | IsTiltInput | BOOL | Has tilt |
+| +0x34 | TiltX | R4 | Tilt X |
+| +0x38 | TiltY | R4 | Tilt Y |
+| +0x3C | IsShotInput | BOOL | Shot |
+| +0x60 | IsWeaponReloadInput | BOOL | Reload |
+| +0x61 | IsTargetAimingInput | BOOL | ADS change |
+| +0x62 | TargetAiming | BOOL | ADS state |
+| +0x70 | IsJump | BOOL | Jump |
+
+### MovementData (0x38) — ns=Game.Battle.EntityModel.BattleCharacter.Movement
+**Position + velocity snapshot for prediction.**
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | X | R4 | World position X |
+| +0x14 | Y | R4 | World position Y |
+| +0x18 | Z | R4 | World position Z |
+| +0x1C | Vx | R4 | Velocity X |
+| +0x20 | Vz | R4 | Velocity Z |
+| +0x28 | Dt | I8 | Delta time |
+| +0x30 | Ts | I8 | Timestamp |
+
+**Access**: BattleCharacterModel → _movementModel → MovementModel+0x10 → TransformModel (pos/rot)
+OR: MovementModel+0x18 → VelocityModel → Reactive\<VT\> (velocity)
+
+### TransformModel (0x40) — ns=Models.Models.TransformModel
+**Entity position and rotation as Reactive floats.**
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | _x | Reactive\<R4\> | X position (read +0x18) |
+| +0x18 | _y | Reactive\<R4\> | Y position (read +0x18) |
+| +0x20 | _z | Reactive\<R4\> | Z position (read +0x18) |
+| +0x28 | _rx | Reactive\<R4\> | Rotation X |
+| +0x30 | _ry | Reactive\<R4\> | Rotation Y |
+| +0x38 | _rz | Reactive\<R4\> | Rotation Z |
+
+### SprintModel (0x38) — ns=Models.Models.Sprint
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | _endTs | Reactive\<I8\> | Sprint end time |
+| +0x18 | _isActive | Reactive\<BOOL\> | Currently sprinting |
+| +0x20 | _cooldownEndTs | Reactive\<I8\> | Cooldown end |
+| +0x28 | _transitionTime | I8 | Transition duration |
+| +0x30 | _cooldownTime | I8 | Cooldown duration |
+
+### LookDirectionModel (0x28) — ns=Models.Models.LookDirection
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | _value | VALUETYPE | Direction vector |
+| +0x1C | _yaw | R4 | Horizontal angle |
+| +0x20 | _pitch | R4 | Vertical angle |
+
+### CrouchModel (0x28) — ns=Models.Models.Crouch
+
+| Offset | Name | Type |
+|--------|------|------|
+| +0x10 | _isCrouching | Reactive\<BOOL\> |
+| +0x18 | _transitionEndTs | Reactive\<I8\> |
+| +0x20 | _transitionTime | I8 |
+
+---
+
+## 51. GlobalModel Complete (0x468) — 140 Fields
+
+### Full GlobalModel Field Map
+**Access**: Game+0xD8 → GameModel+0x30 → GlobalModel
+
+**Core Systems:**
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | UserTimeModel | CLASS | Server time |
+| +0x20 | UserIsRequesting | Reactive\<BOOL\> | Request in progress |
+| +0x28 | EndGameModel | CLASS | Game over state |
+| +0x40 | GlobalNotificationModel | CLASS | Global notifications |
+| +0x48 | PersonalNotificationModel | CLASS | Personal notifs |
+| +0x50 | PlotAlarmNotificationModel | CLASS | Base alarm notifs |
+| +0x58 | SensitivityModel | CLASS | Mouse sensitivity |
+| +0x60 | InBattleSettingsModel | CLASS | Graphics settings |
+| +0x80 | PublicIdModel | CLASS | Player public ID + name |
+| +0x90 | RenameCooldownEndTs | Reactive\<I8\> | Name change cooldown |
+
+**Economy & Progression:**
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0xB8 | RealmModel | CLASS | Realm/map selection |
+| +0xC0 | SettlementModel | CLASS | Settlement info |
+| +0xC8 | PartyModel | CLASS | Party system |
+| +0xD0 | ClanModel | CLASS | Clan system |
+| +0xD8 | RealmBattleStateModel | CLASS | Battle state |
+| +0xE0 | CoinsModel | CLASS | In-game coins |
+| +0xF0 | CryptoCoinsModel | CLASS | Premium currency |
+| +0x108 | ImprisonmentYearsModel | CLASS | Prison years |
+| +0x118 | AchievementsModel | CLASS | Achievement tracking |
+| +0x218 | BattlePassPoints | CLASS | BP points |
+| +0x220 | BattlePass | CLASS | Battle pass state |
+
+**Social & Chat:**
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x298 | ConfiscationModel | CLASS | Item confiscation |
+| +0x2A0 | ChatsModel | CLASS | All chat channels |
+| +0x2B8 | SocialModel | CLASS | Friend system |
+| +0x2C0 | BlackListModel | CLASS | Block list |
+| +0x2E0 | SystemChat | CLASS | System messages |
+| +0x2F0 | ClanBattleChat | CLASS | Clan battle chat |
+| +0x2F8 | PrivateReceivedChat | CLASS | DMs received |
+
+**Platform & System:**
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x388 | SteamAdapter | CLASS | Steam integration |
+| +0x390 | PaymentsModel | CLASS | Payment system |
+| +0x3A0 | EosGlobalModel | CLASS | Epic Online Services |
+| +0x3B8 | VoiceChatGlobalModel | CLASS | Voice chat |
+| +0x3E0 | StreamerModeModel | CLASS | Streamer mode |
+| +0x3E8 | SuicideInputModel | CLASS | Suicide hotkey |
+| +0x3F0 | InstantSurrenderToFedsInputModel | CLASS | Quick surrender |
+
+### Key Sub-Model Details
+
+**PublicIdModel (0x30):**
+| +0x20 | _publicId | Reactive\<I8\> | Unique player ID |
+| +0x28 | _name | Reactive\<STRING\> | Player display name |
+
+**CoinsModel (0x20):**
+| +0x10 | _coinsData | Reactive\<I4\> | Current coin count |
+| +0x18 | _maxCount | I4 | Maximum coins |
+
+**ImprisonmentYearsModel (0x18):**
+| +0x10 | _value | Reactive\<I4\> | Prison years accumulated |
+
+**VipModel (0x18):**
+| +0x10 | _endTs | Reactive\<I8\> | VIP expiry timestamp |
+
+**BattlePassData (0x48):**
+| +0x20 | IsPremiumBought | Reactive\<BOOL\> | Has premium |
+| +0x28 | IsMainRewardClaimed | Reactive\<BOOL\> | Main reward taken |
+| +0x40 | ClaimedRepeatableRewardsCount | Reactive\<I4\> | Repeatable rewards |
+
+**EosGlobalModel (0x30):**
+| +0x10 | HasAntiCheat | BOOL | AntiCheat enabled |
+| +0x11 | HasVoiceChat | BOOL | Voice chat enabled |
+| +0x28 | AntiCheatModel | CLASS | AC details |
+
+**ChatsModel (0x58):**
+| +0x18 | Global | CLASS | Global chat channel |
+| +0x20 | Battle | CLASS | Battle chat |
+| +0x28 | ShooterPolice | CLASS | Police channel |
+| +0x30 | Party | CLASS | Party chat |
+| +0x38 | Clan | CLASS | Clan chat |
+| +0x50 | ShowMiniChat | BOOL | Mini chat visible |
+
+**InBattleSettingsModel (0x78)** — Rendering settings:
+| +0x10 | IsPostProcessingEnabled | BOOL |
+| +0x13 | HBAO | BOOL |
+| +0x14 | MotionBlur | BOOL |
+| +0x68 | IsShadowsEnabled | BOOL |
+| +0x6C | ShadowsDistance | R4 |
+| +0x74 | VehicleAimPointEnabled | BOOL |
+| +0x75 | AimPointKickEnabled | BOOL |
+
+---
+
+## 52. World Structures — Location, Security, Events, Roulette
+
+### LocationDescription (0x228) — ns=Models.References.Location
+**Complete location/map definition — containers, doors, NPCs, spawn points, loot.**
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x30 | StartEntityId | I4 | First entity ID |
+| +0x40 | StaticGeometryFile | STRING | Map geometry |
+| +0x58 | Containers | hashset\<CLASS\> | All containers |
+| +0x60 | Doors | hashset\<CLASS\> | All doors |
+| +0x70 | Exits | CLASS | Exit points |
+| +0x88 | CarSpawnPoints | CLASS | Car spawns |
+| +0x90 | HelicopterSpawnPoints | CLASS | Heli spawns |
+| +0x98 | CopPoint | CLASS | Police station point |
+| +0xA0 | SecurityAlarms | hashset\<CLASS\> | Alarm locations |
+| +0xA8 | SecurityPanels | hashset\<CLASS\> | Hackable panels |
+| +0xB0 | Buildings | hashset\<CLASS\> | Building refs |
+| +0xC0 | MetalDetectors | hashset\<CLASS\> | Metal detector locations |
+| +0xD0 | NpcDescriptions | hashset\<CLASS\> | NPC placements |
+| +0xF1 | ContainPlots | BOOL | Has player plots |
+| +0x148 | IsCustomizationAvailable | BOOL | Has skin shop |
+| +0x1B8 | Roulettes | hashset\<CLASS\> | Roulette tables |
+| +0x1C0 | DefenseBlocks | hashset\<CLASS\> | Defense block locations |
+| +0x1D8 | LocationSellBonus | R4 | Sell price multiplier |
+| +0x1DC | CargoExchangeRevenueBonus | R4 | Cargo bonus |
+| +0x1E0 | LootNodes | hashset\<CLASS\> | Loot spawn nodes |
+| +0x1E8 | StaticLootObjects | hashset\<CLASS\> | Static loot |
+| +0x1F0 | RandomLootObjects | hashset\<CLASS\> | Random loot |
+
+### SecurityAlarmModel (0x30) — ns=Models.Models.SecurityAlarm
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | _alarmTs | Reactive\<I8\> | Alarm trigger time |
+| +0x18 | _isAlarm | Reactive\<BOOL\> | Alarm active |
+| +0x20 | _isHacked | Reactive\<BOOL\> | Panel hacked |
+| +0x28 | Description | CLASS | Static description |
+
+### SecurityPanelModel (0x20) — Hackable security panel
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | _isHacked | Reactive\<BOOL\> | Is hacked |
+| +0x18 | Description | CLASS | → SecurityPanelDescription |
+
+### SecurityPanelDescription (0x30):
+| +0x20 | RepairTime | I8 | Time to repair |
+| +0x28 | HackTime | I8 | Time to hack |
+
+### LocationEventModel (0x60) — ns=Game.Battle.LocationEvents
+**Dynamic location events (heists, special spawns).**
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | HasEvent | BOOL | Event active |
+| +0x18 | Description | CLASS | Event description |
+| +0x20 | PlayerRole | CLASS | Player's role in event |
+| +0x28 | StartEventTime | I8 | Event start |
+| +0x30 | EndEventTime | I8 | Event end |
+| +0x38 | EndPrepareTime | I8 | Prep phase end |
+| +0x40 | EventPositions | hashset\<CLASS\> | Event marker positions |
+| +0x58 | CreateStartNotification | BOOL | Show notification |
+| +0x5C | EntityId | I4 | Event entity |
+
+### RouletteModel (0x38) — ns=Models.Models.Roulette
+
+| Offset | Name | Type | Notes |
+|--------|------|------|-------|
+| +0x10 | _data | CLASS | Persistent data |
+| +0x20 | Phase | Reactive\<CLASS\> | Current phase (betting/spinning/result) |
+| +0x28 | PhaseEndTs | Reactive\<I8\> | Phase timer |
+| +0x30 | WinningNumber | Reactive\<I4\> | Last winning number |
+
+### MetalDetectorModel (0x40):
+| +0x10 | Id | I4 | Detector entity ID |
+| +0x28 | IsSignal | Reactive\<BOOL\> | Currently detecting |
+
+### BollardModel (0x28):
+| +0x10 | _state | Reactive\<CLASS\> | Up/Down state |
+| +0x18 | _cooldownTs | Reactive\<I8\> | Action cooldown |
+
+### DoorDescription (0x100) — ns=Models.References.Door:
+| +0x20 | UnlockTime | I8 | Time to unlock |
+| +0x28 | StateChangeCooldownTime | I8 | Cooldown |
+| +0x50 | UnlockCumulativePoints | I4 | Points needed |
+
+### ContainerDescription (0x40):
+| +0x28 | DrillFunc | Lazy\<CLASS\> | Drill description |
+| +0x30 | UnlockTime | I8 | Unlock duration |
+| +0x38 | PointsByCumulativeItem | hashset\<CLASS, I4\> | Points per item |
+
+---
+
+## 53. Entity Models — Entity Type Hierarchy
+
+### EntityModel (0x18) — Base for all entities
+| +0x10 | Id | I4 | Entity ID |
+
+### PlayerEntityModel (0x30) — ns=Game.Battle.EntityModel.Player
+| +0x18 | ClientModel | CLASS | Client-side prediction |
+| +0x20 | ServerModel | CLASS | Server-authoritative |
+| +0x28 | PublicId | I8 | Player's public ID |
+
+### BattleCharacterEntityModel (0x38) — ns=Game.Battle.EntityModel.BattleCharacter
+| +0x18 | _slots | CLASS | Character slots |
+| +0x20 | ClientModel | CLASS | Client model |
+| +0x28 | ServerModel | CLASS | Server model |
+| +0x30 | SimulatedModel | CLASS | Simulated/predicted model |
+
+### CarEntityModel (0x28) — ns=Game.Battle.EntityModel.Car
+| +0x18 | ServerModel | CLASS | Server CarModel |
+| +0x20 | ClientModel | CLASS | Client CarModel |
+
+### HelicopterEntityModel (0x28) — ns=Game.Battle.EntityModel.Helicopter.Models
+| +0x18 | ServerModel | CLASS | Server HelicopterModel |
+| +0x20 | ClientModel | CLASS | Client HelicopterModel |
+
+### Additional Models Found
+
+**MeleeAttackModel (0x20):**
+| +0x10 | _hitTs | Reactive\<I8\> | Last hit timestamp |
+| +0x18 | _surfaceHit | Reactive\<U1\> | Surface type hit |
+
+**ArrestTargetModel (0x68):**
+| +0x10 | _arrestState | Reactive\<CLASS\> | Current arrest state |
+| +0x18 | _endTs | Reactive\<I8\> | Arrest end time |
+| +0x28 | _copEntityId | I4 | Arresting cop entity |
+| +0x30 | _copName | STRING | Arresting cop name |
+| +0x38 | _copClanTag | STRING | Cop's clan tag |
+| +0x48 | _handcuffingCops | hashset\<I4\> | All cops handcuffing |
+
+**ProlongedInteractionModel (0x28):**
+| +0x10 | _entityId | Reactive\<I4\> | Target entity |
+| +0x18 | _endTs | Reactive\<I8\> | End timestamp |
+| +0x20 | _mutuallyExclusiveProcess | Reactive\<CLASS\> | Blocking process |
+
+**InVehicleModel (0x28):**
+| +0x10 | _entityId | Reactive\<I4\> | Vehicle entity ID |
+| +0x18 | _seatSlot | Reactive\<CLASS\> | Seat position |
+| +0x20 | _vehicleType | Reactive\<CLASS\> | Car/Helicopter |
+
+**KnockdownModel (0x20):**
+| +0x10 | _endTs | Reactive\<I8\> | Knockdown end time |
+| +0x18 | _isKnockedForward | Reactive\<BOOL\> | Direction |
+
+**SkeletonAnimationModel (0x118):**
+| +0x0E8 | RelativeVelocity | R4 | Animation move speed |
+| +0x0EC | RelativeVelocityDirection | VALUETYPE | Move direction |
+| +0x0FC | MoveMode | VALUETYPE | Current move mode enum |
+| +0x104 | Sprint | R4 | Sprint blend |
+| +0x108 | Crouch | R4 | Crouch blend |
+
+**PersonalRepositoryData (0x38):**
+| +0x20 | Inventory | CLASS | Stash inventory |
+| +0x28 | LineCount | Reactive\<I4\> | Stash lines |
+| +0x30 | TakeOnlyLinesCount | Reactive\<I4\> | Take-only lines |
+
+**MailData (0xB0) — Complete mail rewards:**
+| +0x28 | ReceivedTs | Reactive\<I8\> | Receive time |
+| +0x30 | IsRead | Reactive\<BOOL\> | Read status |
+| +0x48 | CryptoCoinsAmount | Reactive\<I4\> | Premium currency |
+| +0x50 | CoinsAmount | Reactive\<I4\> | Coins reward |
+| +0x58 | CashAmount | Reactive\<I4\> | Cash reward |
+| +0x68-0xA8 | Bodies/FBodies/Bags/Masks/Keychains/Cars/Helicopters/WeaponSkins/Items | hashset\<CLASS\> | Reward items |
+
+**AchievementsData (0x30):**
+| +0x20 | AchievementsCompleted | hashset\<CLASS\> | Completed achievements |
+| +0x28 | AchievementsInProgress | Dict\<CLASS, Reactive\<I4\>\> | Progress tracking |
+
+**AchievementDescription (0x70):**
+| +0x20 | AmountRequired | I4 | Amount needed |
+| +0x24 | DiscardedOnRealmLeave | BOOL | Reset on realm change |
+| +0x28-0x68 | LazyCarRewards/HelicopterRewards/WeaponSkinRewards/EmotionRewards/etc. | Lazy\<hashset\> | Reward pools |
+
+**BattlePassDescription (0x78):**
+| +0x20 | StartTs | I8 | Season start |
+| +0x28 | EndTs | I8 | Season end |
+| +0x30 | PremiumCryptoCoinsPrice | I4 | Premium price |
+| +0x38 | Pages | hashset\<CLASS\> | BP pages |
+| +0x48 | MainReward | CLASS | Final reward |
+
+**RegionUserModel (0xC8) — Player account data:**
+| +0x28 | VipModel | CLASS | → VipModel (VIP status) |
+| +0x48 | Vehicles | CLASS | Owned vehicles |
+| +0x50 | CryptoCoinsModel | CLASS | Premium currency |
+| +0x58-0x88 | OwnedCharacterBodiesSkins/FBodiesSkins/BagsSkins/MasksSkins/KeychainsSkins/WeaponSkins/Emotions | persistent\<CLASS\> | All owned cosmetics |
+| +0xB8 | MailboxModel | CLASS | Mailbox |
+| +0xC0 | CustomizationModel | CLASS | Character appearance |
+
+---
+
+### Updated Final Totals
+
+| Category | Classes | Fields |
+|----------|---------|--------|
+| Character Core | 15+ classes | 350+ fields |
+| Combat & Knockout | 10+ classes | 80+ fields |
+| Vehicle System | 20+ classes | 250+ fields |
+| World Entities | 15+ classes | 100+ fields |
+| Player Economy | 8+ classes | 100+ fields |
+| Party & Social | 8+ classes | 50+ fields |
+| Environment & Security | 12+ classes | 80+ fields |
+| Weapon & Item System | 15+ classes | 150+ fields |
+| Clan System | 8+ classes | 60+ fields |
+| Workbench & Production | 6+ classes | 30+ fields |
+| Game State & Connection | 8+ classes | 50+ fields |
+| Customization & Skins | 6+ classes | 50+ fields |
+| Inventory & Equip | 8+ classes | 70+ fields |
+| Input & Movement | 10+ classes | 100+ fields |
+| GlobalModel Tree | 20+ classes | 200+ fields |
+| Location & World | 10+ classes | 80+ fields |
+| Entity Hierarchy | 8+ classes | 30+ fields |
+| **Total** | **~250+ classes** | **~1850+ fields** |
+
+**95+ implementable features identified across S+/S/A/B/C tiers.**
